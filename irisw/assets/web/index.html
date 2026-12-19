@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>TDX-IRISW</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div id="app">
+  <aside id="sidebar" class="sidebar" aria-label="Sections">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <div>
+        <div class="brand-name">TDX-IRISW</div>
+        <div class="brand-sub">WhatsApp runtime inspection</div>
+      </div>
+    </div>
+    <nav id="nav" class="nav"></nav>
+    <div class="sidebar-foot">
+      <button id="theme-toggle" class="btn ghost small" type="button">Theme</button>
+      <div id="home-tag" class="micro"></div>
+    </div>
+  </aside>
+  <div class="workspace">
+    <header class="topbar">
+      <button id="menu-toggle" class="btn ghost small menu-btn" type="button" aria-label="Toggle navigation">Menu</button>
+      <div class="topbar-title">
+        <span id="view-title">Overview</span>
+        <span id="view-sub" class="micro"></span>
+      </div>
+      <select id="target-select" class="target-select" aria-label="Target app instance" title="Target package and Android user"></select>
+      <div class="global-search">
+        <input id="global-search" type="search" placeholder="Search classes, chats, contacts, scripts" autocomplete="off" spellcheck="false" aria-label="Global search">
+        <div id="search-results" class="search-results" hidden></div>
+      </div>
+      <div id="status-pills" class="pills" aria-live="polite"></div>
+    </header>
+    <main id="view" class="view" tabindex="-1"></main>
+  </div>
+</div>
+<div id="toasts" class="toasts" aria-live="polite"></div>
+<script src="/core.js"></script>
+<script src="/views-runtime.js"></script>
+<script src="/views-data.js"></script>
+<script src="/views-tools.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>
