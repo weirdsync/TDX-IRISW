@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check dashboard JavaScript syntax
+        run: for f in irisw/assets/web/*.js; do node --check "$f"; done
+
+      - name: Rebuild agent bundle
+        working-directory: agents
+        run: npm ci && npm run build
+
+      - name: Verify committed agent bundle is current
+        run: git diff --exit-code -- irisw/assets/irisw-agent.js

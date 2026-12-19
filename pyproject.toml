@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tdx-irisw"
+version = "0.2.0"
+description = "Root-based runtime inspection, hooking and snapshot analysis toolkit for WhatsApp on Android"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "weirdsync" }]
+keywords = ["android", "frida", "whatsapp", "runtime-inspection", "reverse-engineering"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Operating System :: Android",
+  "License :: OSI Approved :: MIT License",
+]
+dependencies = []
+
+[project.scripts]
+irisw = "irisw.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["irisw*"]
+
+[tool.setuptools.package-data]
+irisw = ["assets/*.js", "assets/*.json", "assets/web/*"]
