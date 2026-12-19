@@ -1,0 +1,11 @@
+{
+  "name": "runtime-info",
+  "description": "Read runtime.info and the current Java stack of the agent thread. Requires an attached runtime.",
+  "tags": ["runtime", "info"],
+  "steps": [
+    {"op": "runtime.call", "method": "runtime.info", "timeout": 10, "as": "info"},
+    {"op": "runtime.call", "method": "runtime.javaStack", "params": {"limit": 12}, "timeout": 10, "as": "stack"},
+    {"op": "report", "key": "info", "value": "{{info}}"},
+    {"op": "report", "key": "stack", "value": "{{stack.stack}}"}
+  ]
+}

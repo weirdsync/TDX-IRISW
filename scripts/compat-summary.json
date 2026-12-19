@@ -1,0 +1,12 @@
+{
+  "name": "compat-summary",
+  "description": "Evaluate the version compatibility knowledge base using offline sources and report the anchor summary.",
+  "tags": ["compatibility", "knowledge"],
+  "steps": [
+    {"op": "compat.evaluate", "as": "compat"},
+    {"op": "assert", "notNull": "{{compat.summary}}"},
+    {"op": "report", "key": "observedVersion", "value": "{{compat.observed_version}}"},
+    {"op": "report", "key": "referenceVersion", "value": "{{compat.reference_build.version_name}}"},
+    {"op": "report", "key": "summary", "value": "{{compat.summary}}"}
+  ]
+}

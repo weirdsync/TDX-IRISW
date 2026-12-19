@@ -1,0 +1,15 @@
+{
+  "name": "device-and-compat",
+  "description": "Example custom script: collect device facts and evaluate compatibility without attaching to WhatsApp.",
+  "tags": ["example", "device", "compatibility"],
+  "steps": [
+    {"op": "device.facts", "as": "device"},
+    {"op": "assert", "equals": ["{{device.root}}", true]},
+    {"op": "compat.evaluate", "as": "compat"},
+    {"op": "report", "key": "android", "value": "{{device.android}}"},
+    {"op": "report", "key": "sdk", "value": "{{device.sdk}}"},
+    {"op": "report", "key": "injectorPresent", "value": "{{device.injector_present}}"},
+    {"op": "report", "key": "observedVersion", "value": "{{compat.observed_version}}"},
+    {"op": "report", "key": "anchorSummary", "value": "{{compat.summary}}"}
+  ]
+}

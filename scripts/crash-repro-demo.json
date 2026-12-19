@@ -1,0 +1,23 @@
+{
+  "name": "crash-repro-demo",
+  "description": "Reproduce a crash-mode hook failure on android.os.Bundle.putString during selftest.bundle, then remove the hook and confirm the target survives and works normally. Requires an attached runtime.",
+  "tags": ["hooks", "crash", "selftest"],
+  "steps": [
+    {
+      "op": "hook.add",
+      "className": "android.os.Bundle",
+      "methodName": "putString",
+      "mode": "crash",
+      "crashMessage": "IRISW crash reproduction demo",
+      "argumentTypes": ["java.lang.String", "java.lang.String"],
+      "maxHits": 5,
+      "as": "hook"
+    },
+    {"op": "runtime.call", "method": "selftest.bundle", "timeout": 10, "expectError": "IRISW crash reproduction demo", "as": "crash"},
+    {"op": "hook.remove", "hookId": "{{hook.hook.id}}", "as": "removed"},
+    {"op": "runtime.call", "method": "selftest.bundle", "timeout": 10, "as": "restored"},
+    {"op": "assert", "equals": ["{{restored.stored}}", "{{restored.readBack}}"]},
+    {"op": "report", "key": "crashError", "value": "{{crash.error}}"},
+    {"op": "report", "key": "readBackAfterRemove", "value": "{{restored.readBack}}"}
+  ]
+}

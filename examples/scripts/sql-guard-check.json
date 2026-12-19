@@ -1,0 +1,17 @@
+{
+  "name": "sql-guard-check",
+  "description": "Example script: confirm the read-only guard rejects a write statement with expectError, then read a safe count.",
+  "tags": ["example", "database", "read-only"],
+  "steps": [
+    {
+      "op": "db.query",
+      "database": "wa",
+      "sql": "DELETE FROM wa_contacts",
+      "expectError": "read-only",
+      "as": "rejected"
+    },
+    {"op": "db.query", "database": "wa", "sql": "SELECT COUNT(*) AS n FROM wa_contacts", "as": "contacts"},
+    {"op": "report", "key": "rejectedError", "value": "{{rejected.error}}"},
+    {"op": "report", "key": "waContactRows", "value": "{{contacts.rows.0.0}}"}
+  ]
+}

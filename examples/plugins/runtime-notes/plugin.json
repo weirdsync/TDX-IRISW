@@ -1,0 +1,7 @@
+{
+  "name": "runtime-notes",
+  "version": "0.1.0",
+  "description": "Example plugin: adds a short runtime and package summary section to generated reports.",
+  "api_version": 1,
+  "entry": "main.py"
+}

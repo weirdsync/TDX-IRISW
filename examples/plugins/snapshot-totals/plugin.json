@@ -1,0 +1,7 @@
+{
+  "name": "snapshot-totals",
+  "version": "0.1.0",
+  "description": "Example plugin: lists per-database row counts collected in the report snapshot.",
+  "api_version": 1,
+  "entry": "main.py"
+}

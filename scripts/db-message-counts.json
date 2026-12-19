@@ -1,0 +1,14 @@
+{
+  "name": "db-message-counts",
+  "description": "Read-only summary of message totals, visible chats and message type counts from the msgstore snapshot.",
+  "tags": ["database", "messaging"],
+  "steps": [
+    {"op": "db.query", "database": "msgstore", "sql": "SELECT COUNT(*) AS n FROM message", "as": "messages"},
+    {"op": "db.query", "database": "msgstore", "sql": "SELECT COUNT(*) AS n FROM chat WHERE hidden = 0", "as": "visible_chats"},
+    {"op": "db.query", "database": "msgstore", "sql": "SELECT message_type, COUNT(*) AS n FROM message GROUP BY message_type ORDER BY n DESC LIMIT 16", "as": "types"},
+    {"op": "assert", "atLeast": {"value": "{{messages.rows}}", "min": 1}},
+    {"op": "report", "key": "messages", "value": "{{messages.rows.0.0}}"},
+    {"op": "report", "key": "visibleChats", "value": "{{visible_chats.rows.0.0}}"},
+    {"op": "report", "key": "types", "value": "{{types.rows}}"}
+  ]
+}

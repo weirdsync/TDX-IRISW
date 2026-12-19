@@ -1,0 +1,14 @@
+{
+  "name": "runtime-selftest",
+  "description": "Ping the agent, read process info and run the Bundle round-trip self test. Requires an attached runtime.",
+  "tags": ["runtime", "selftest"],
+  "steps": [
+    {"op": "runtime.call", "method": "runtime.ping", "timeout": 10, "as": "ping"},
+    {"op": "runtime.call", "method": "runtime.info", "timeout": 10, "as": "info"},
+    {"op": "runtime.call", "method": "selftest.bundle", "timeout": 10, "as": "selftest"},
+    {"op": "assert", "equals": ["{{selftest.stored}}", "{{selftest.readBack}}"]},
+    {"op": "report", "key": "ping", "value": "{{ping}}"},
+    {"op": "report", "key": "processName", "value": "{{info.processName}}"},
+    {"op": "report", "key": "bundleRoundTrip", "value": "{{selftest.readBack}}"}
+  ]
+}

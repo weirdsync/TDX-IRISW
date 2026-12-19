@@ -1,0 +1,23 @@
+{
+  "name": "hook-skip-demo",
+  "description": "Install a skip-mode hook on android.os.Bundle.putString, confirm the value is not stored, remove the hook and confirm normal storage returns. Requires an attached runtime.",
+  "tags": ["hooks", "skip", "selftest"],
+  "steps": [
+    {
+      "op": "hook.add",
+      "className": "android.os.Bundle",
+      "methodName": "putString",
+      "mode": "skip",
+      "argumentTypes": ["java.lang.String", "java.lang.String"],
+      "maxHits": 20,
+      "as": "hook"
+    },
+    {"op": "runtime.call", "method": "selftest.bundle", "timeout": 10, "as": "skipped"},
+    {"op": "assert", "equals": ["{{skipped.readBack}}", null]},
+    {"op": "hook.remove", "hookId": "{{hook.hook.id}}", "as": "removed"},
+    {"op": "runtime.call", "method": "selftest.bundle", "timeout": 10, "as": "restored"},
+    {"op": "assert", "equals": ["{{restored.stored}}", "{{restored.readBack}}"]},
+    {"op": "report", "key": "readBackWhileSkipped", "value": "{{skipped.readBack}}"},
+    {"op": "report", "key": "readBackAfterRemove", "value": "{{restored.readBack}}"}
+  ]
+}

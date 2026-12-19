@@ -1,0 +1,25 @@
+{
+  "name": "hook-observe-demo",
+  "description": "Observe android.os.Bundle.putString calls during selftest.bundle, record the arguments, then remove the hook and confirm the round trip still works. Requires an attached runtime.",
+  "tags": ["hooks", "observe", "selftest"],
+  "steps": [
+    {
+      "op": "hook.add",
+      "className": "android.os.Bundle",
+      "methodName": "putString",
+      "mode": "observe",
+      "argumentTypes": ["java.lang.String", "java.lang.String"],
+      "captureStack": true,
+      "maxHits": 20,
+      "as": "hook"
+    },
+    {"op": "runtime.call", "method": "selftest.bundle", "timeout": 10, "as": "selftest"},
+    {"op": "assert", "equals": ["{{selftest.stored}}", "{{selftest.readBack}}"]},
+    {"op": "runtime.call", "method": "hooks.history", "params": {"hookId": "{{hook.hook.id}}", "limit": 10}, "as": "history"},
+    {"op": "assert", "atLeast": {"value": "{{history.events}}", "min": 1}},
+    {"op": "hook.remove", "hookId": "{{hook.hook.id}}", "as": "removed"},
+    {"op": "report", "key": "hookId", "value": "{{hook.hook.id}}"},
+    {"op": "report", "key": "capturedEvents", "value": "{{history.events}}"},
+    {"op": "report", "key": "roundTripAfterRemove", "value": "{{selftest.readBack}}"}
+  ]
+}
