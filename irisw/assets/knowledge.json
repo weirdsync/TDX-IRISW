@@ -1,0 +1,183 @@
+{
+  "schema": 1,
+  "updated": "2026-12-19",
+  "reference_build": {
+    "package": "com.whatsapp",
+    "version_name": "2.26.49.97",
+    "version_code": 264909700,
+    "android": "16",
+    "device": "generic arm64 Android 16 device"
+  },
+  "anchors": [
+    {
+      "id": "framework.activity-thread",
+      "type": "class",
+      "target": "android.app.ActivityThread",
+      "label": "ActivityThread",
+      "origin": "framework",
+      "status": "verified",
+      "verified_on": "2.26.49.97",
+      "purpose": "Resolves the running Application object, its ClassLoader and the process name from inside the target.",
+      "evidence": "Agent calls ActivityThread.currentApplication(), getClassLoader(), getPackageName() and currentProcessName() in the live process."
+    },
+    {
+      "id": "framework.bundle",
+      "type": "class",
+      "target": "android.os.Bundle",
+      "label": "Bundle",
+      "origin": "framework",
+      "status": "verified",
+      "verified_on": "2.26.49.97",
+      "purpose": "Harmless carrier class used to verify wrapper inspection, hook installation, original call forwarding and unhook.",
+      "evidence": "Hook on Bundle.putString(String,String) fired, forwarded through this.putString(...) and was restored with implementation = null while the target stayed alive."
+    },
+    {
+      "id": "framework.text-utils",
+      "type": "class",
+      "target": "android.text.TextUtils",
+      "label": "TextUtils",
+      "origin": "framework",
+      "status": "observed",
+      "verified_on": "2.26.49.97",
+      "purpose": "Wrapper creation observed in the attached process; overloads require explicit argument types.",
+      "evidence": "Java.use('android.text.TextUtils') resolved; isEmpty requires overload('java.lang.CharSequence')."
+    },
+    {
+      "id": "wa.send-e2e-message-job",
+      "type": "class",
+      "target": "com.whatsapp.jobqueue.job.SendE2EMessageJob",
+      "label": "SendE2EMessageJob",
+      "origin": "app",
+      "status": "observed",
+      "verified_on": "2.26.49.97",
+      "purpose": "Example app class whose name is already stable in this build. Listed as a discovery target, not as a stable API.",
+      "evidence": "Present in classes9.dex, in the live loaded-class scan and through Java.use(). Wrapper metadata reports Cox(Context) and a 43-argument constructor. Obfuscated members can change in any update."
+    },
+    {
+      "id": "wa.sqlite-database",
+      "type": "class",
+      "target": "android.database.sqlite.SQLiteDatabase",
+      "label": "SQLiteDatabase",
+      "origin": "framework",
+      "status": "candidate",
+      "verified_on": null,
+      "purpose": "Candidate hook point for observing database statements if read-only snapshot copies are not enough.",
+      "evidence": "Not exercised by the bundled agent. Presence check runs on demand."
+    },
+    {
+      "id": "db.msgstore.chat",
+      "type": "table",
+      "target": "msgstore.db:chat",
+      "label": "msgstore.chat",
+      "origin": "data",
+      "status": "verified",
+      "verified_on": "2.26.49.97",
+      "purpose": "One row per conversation. Used by the Chats view with jid, message and subject joins.",
+      "evidence": "Verified against a root-copied snapshot of the reference build; row counts omitted."
+    },
+    {
+      "id": "db.msgstore.jid",
+      "type": "table",
+      "target": "msgstore.db:jid",
+      "label": "msgstore.jid",
+      "origin": "data",
+      "status": "verified",
+      "verified_on": "2.26.49.97",
+      "purpose": "Maps row ids used throughout msgstore to raw JIDs (phone, LID, group).",
+      "evidence": "Snapshot schema verified: columns _id, user, server, agent, device, type, raw_string."
+    },
+    {
+      "id": "db.msgstore.message",
+      "type": "table",
+      "target": "msgstore.db:message",
+      "label": "msgstore.message",
+      "origin": "data",
+      "status": "verified",
+      "verified_on": "2.26.49.97",
+      "purpose": "Message rows with chat_row_id, sender_jid_row_id, from_me, timestamp, message_type and text_data.",
+      "evidence": "Snapshot schema verified; text_data holds plain text for message_type 0."
+    },
+    {
+      "id": "db.msgstore.message_media",
+      "type": "table",
+      "target": "msgstore.db:message_media",
+      "label": "msgstore.message_media",
+      "origin": "data",
+      "status": "verified",
+      "verified_on": "2.26.49.97",
+      "purpose": "Media metadata keyed by message_row_id: mime_type, file_size, width, height, media_name, file_path.",
+      "evidence": "Snapshot schema verified; mime types include image/jpeg and image/webp."
+    },
+    {
+      "id": "db.msgstore.message_quoted",
+      "type": "table",
+      "target": "msgstore.db:message_quoted",
+      "label": "msgstore.message_quoted",
+      "origin": "data",
+      "status": "verified",
+      "verified_on": "2.26.49.97",
+      "purpose": "Reply metadata (quoted message text, sender, type) keyed by message_row_id.",
+      "evidence": "Verified against a root-copied snapshot of the reference build; row counts omitted."
+    },
+    {
+      "id": "db.msgstore.message_types",
+      "type": "table",
+      "target": "msgstore.db:message_type",
+      "label": "msgstore message types",
+      "origin": "data",
+      "status": "candidate",
+      "verified_on": null,
+      "purpose": "A lookup table for message_type ids is not present in this database file. The raw integer is shown as returned.",
+      "evidence": "No table named message_type exists in msgstore.db 2.26.49.97; the message_type column exists on message."
+    },
+    {
+      "id": "db.wa.contacts",
+      "type": "table",
+      "target": "wa.db:wa_contacts",
+      "label": "wa.wa_contacts",
+      "origin": "data",
+      "status": "verified",
+      "verified_on": "2.26.49.97",
+      "purpose": "Contact directory used to label chats and messages with display names.",
+      "evidence": "Snapshot schema verified; wa_contacts includes is_whatsapp_user and display-name columns."
+    },
+    {
+      "id": "prefs.self-identity",
+      "type": "pref",
+      "target": "com.whatsapp_preferences_light.xml:self_lid",
+      "label": "own LID and push name",
+      "origin": "data",
+      "status": "verified",
+      "verified_on": "2.26.49.97",
+      "purpose": "Own account identifiers used by the Profile view: self_lid, self_user_name, my_current_status.",
+      "evidence": "Keys read from the root copy of com.whatsapp_preferences_light.xml through the profile inspector."
+    }
+  ],
+  "limits": [
+    {
+      "id": "limit-art-reflection",
+      "title": "Java reflection crashes this ART build",
+      "detail": "Calling java.lang.reflect methods such as Class.getDeclaredMethods() from an injected thread caused a SIGSEGV inside ART InvokeVirtualOrInterfaceWithVarArgs on the reference build. The agent introspects Java.use wrappers instead, so class discovery does not call reflection."
+    },
+    {
+      "id": "limit-object-fields",
+      "title": "Object field traversal is experimental",
+      "detail": "Reading instance fields through wrapper Field.value caused a target crash during development on this ROM. Object graph inspection exists in the agent behind an explicit warning and should be treated as able to restart the target."
+    },
+    {
+      "id": "limit-loaded-classes",
+      "title": "Live class enumeration is expensive",
+      "detail": "The agent's loaded-class scan uses ART's class visitor and can take seconds on a full WhatsApp process. Static DEX search is the default; live class listing is explicit and labelled experimental."
+    },
+    {
+      "id": "limit-freezer",
+      "title": "Cached apps are frozen by Android",
+      "detail": "frida-inject refuses frozen targets. The runtime runs 'cmd activity unfreeze --sticky <pid>' before injecting; without it attach fails with 'Unable to attach to process frozen by the cgroup freezer'."
+    },
+    {
+      "id": "limit-version-drift",
+      "title": "Obfuscated members move between builds",
+      "detail": "Class names in com.whatsapp are not an API. Knowledge base entries carry the version they were verified on; re-run discovery after every app update."
+    }
+  ]
+}
