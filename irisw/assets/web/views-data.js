@@ -66,6 +66,7 @@
         msgOrder: 'newest',
         msgStarred: false,
         msgFromMe: '',
+        includeText: false,
         msgOffset: 0,
         msgLimit: 30,
         messages: null,
@@ -167,7 +168,8 @@
           title: 'Messages: ' + chat.name,
           sub: (chat.jid || 'no jid') + ' | chat id ' + chat.chat_id + (st.messages ? ' | ' + fmtNum(st.messages.total) + ' matching' : ''),
         });
-        const searchInput = h('input', { type: 'search', placeholder: 'Search text in this chat', value: st.msgQuery, 'aria-label': 'Search messages' });
+        const includeTextBox = h('input', { type: 'checkbox', checked: !!st.includeText, 'aria-label': 'Show message text' });
+        const searchInput = h('input', { type: 'search', placeholder: 'Search snapshot text', value: st.msgQuery, 'aria-label': 'Search messages' });
         searchInput.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') { st.msgQuery = searchInput.value.trim(); st.msgOffset = 0; loadMessages(); } });
         const orderSel = h('select', { 'aria-label': 'Message order' },
           h('option', { value: 'newest', selected: st.msgOrder === 'newest' }, 'newest first'),
@@ -182,10 +184,12 @@
         starBox.addEventListener('change', function () { st.msgStarred = starBox.checked; st.msgOffset = 0; loadMessages(); });
         const searchBtn = h('button', { class: 'btn small primary', type: 'button', onclick: function () { st.msgQuery = searchInput.value.trim(); st.msgOffset = 0; loadMessages(); } }, 'Search');
         const resetBtn = h('button', { class: 'btn small ghost', type: 'button', onclick: function () {
-          st.msgQuery = ''; st.msgOrder = 'newest'; st.msgStarred = false; st.msgFromMe = ''; st.msgOffset = 0; loadMessages();
+          st.msgQuery = ''; st.msgOrder = 'newest'; st.msgStarred = false; st.msgFromMe = ''; st.includeText = false; st.msgOffset = 0; loadMessages();
         } }, 'Reset filters');
+        includeTextBox.addEventListener('change', function () { st.includeText = includeTextBox.checked; loadMessages(); });
         panel.appendChild(h('div', { class: 'form-inline', style: { marginBottom: '10px' } },
-          fieldEl('Text', searchInput), fieldEl('Order', orderSel), fieldEl('Direction', dirSel),
+          fieldEl('Search text', searchInput), fieldEl('Order', orderSel), fieldEl('Direction', dirSel),
+          h('label', { class: 'check' }, includeTextBox, 'show message text'),
           h('label', { class: 'check' }, starBox, 'starred only'), searchBtn, resetBtn));
 
         if (st.messagesLoading) { panel.appendChild(loadingEl('Loading messages')); return panel; }
@@ -206,7 +210,7 @@
             { key: 'from_me', label: 'Dir', render: function (r) { return r.from_me ? badge('me', 'info') : badge('other', ''); } },
             { key: 'type_label', label: 'Type', className: 'tight' },
             { key: 'text', label: 'Text', render: function (r) {
-                const text = r.text ? r.text : (r.has_media ? '[' + r.type_label + ']' : '');
+                  const text = typeof r.text === 'string' && r.text ? r.text : (r.text && r.text.redacted ? '[text hidden, ' + r.text.length + ' chars]' : (r.has_media ? '[' + r.type_label + ']' : ''));
                 return h('div', null,
                   h('div', { class: 'break', text: text || '(empty)' }),
                   h('div', { class: 'sub' }, (r.from_me ? '' : (r.sender_name || '') + '  ') + (r.has_media ? r.media_mime || 'media' : '') + (r.starred ? '  starred' : '')));
@@ -281,7 +285,7 @@
           if (st.messageDetailError) {
             right.appendChild(panelEl({ title: 'Message detail' }, errorEl(st.messageDetailError)));
           } else if (st.messageDetail) {
-            right.appendChild(panelEl({ title: 'Message detail', sub: 'id ' + st.messageDetail.id + ' | ' + st.messageDetail.type_label + (st.messageDetail.quoted ? ' | has quoted reply' : '') + (st.messageDetail.media ? ' | has media record' : ''),
+            right.appendChild(panelEl({ title: 'Message detail', sub: 'snapshot ' + ((st.messageDetail.freshness && st.messageDetail.freshness.freshness) || 'unknown') + ' | id ' + st.messageDetail.id + ' | ' + st.messageDetail.type_label + (st.messageDetail.quoted ? ' | has quoted reply' : '') + (st.messageDetail.media ? ' | has media record' : ''),
               actions: h('button', { class: 'btn small ghost', type: 'button', onclick: function () { st.messageDetail = null; drawChats(); } }, 'Close') },
               dataView(st.messageDetail, { depth: 2 })));
           }
@@ -394,6 +398,7 @@
             chat_id: chat.chat_id, q: st.msgQuery, order: st.msgOrder, limit: st.msgLimit, offset: st.msgOffset,
             starred: st.msgStarred ? '1' : '',
             from_me: st.msgFromMe,
+            include_text: st.includeText ? '1' : '',
           });
           if (seq !== msgSeq) return;
           st.messages = r;
@@ -410,7 +415,7 @@
       async function loadMessage(id) {
         st.messageDetailError = null;
         try {
-          st.messageDetail = await apiGet('/api/messaging/message', { id: id });
+          st.messageDetail = await apiGet('/api/messaging/message', { id: id, include_text: st.includeText ? '1' : '' });
         } catch (err) {
           st.messageDetail = null;
           st.messageDetailError = err;

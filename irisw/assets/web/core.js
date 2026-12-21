@@ -71,6 +71,13 @@ class ApiError extends Error {
   }
 }
 
+/* The server injects the per-process API token as a meta tag in index.html
+   so it never has to be fetched from an endpoint other origins could read. */
+function apiToken() {
+  const meta = document.querySelector('meta[name="irisw-token"]');
+  return meta ? (meta.getAttribute('content') || '') : '';
+}
+
 async function api(method, path, opts) {
   opts = opts || {};
   let url = path;
@@ -84,6 +91,8 @@ async function api(method, path, opts) {
     if (s) url += '?' + s;
   }
   const init = { method: method, headers: {} };
+  const token = apiToken();
+  if (token) init.headers['X-IRISW-Token'] = token;
   if (method !== 'GET' && opts.body !== undefined) {
     init.headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(opts.body);

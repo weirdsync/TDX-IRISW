@@ -8,6 +8,7 @@
       "className": "android.os.Bundle",
       "methodName": "putString",
       "mode": "crash",
+      "confirmCrash": true,
       "crashMessage": "IRISW crash reproduction demo",
       "argumentTypes": ["java.lang.String", "java.lang.String"],
       "maxHits": 5,

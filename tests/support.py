@@ -2,18 +2,46 @@
 
 from __future__ import annotations
 
+import http.client
 import re
 import sqlite3
 import struct
 import sys
 import zipfile
 from pathlib import Path
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from irisw.root import CommandResult, RootError  # noqa: E402
+
+API_TOKEN_HEADER = "X-IRISW-Token"
+
+
+def http_request(
+    port: int,
+    method: str,
+    path: str,
+    token: str | None = None,
+    body: bytes | None = None,
+    headers: dict | None = None,
+    timeout: float = 15.0,
+):
+    """Minimal HTTP/1.1 client for the local API; attaches the token header when given."""
+    merged = dict(headers or {})
+    if token is not None:
+        merged.setdefault(API_TOKEN_HEADER, token)
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        conn.request(method, path, body=body, headers=merged)
+        response = conn.getresponse()
+        payload = response.read()
+        out_headers = {k.lower(): v for k, v in response.getheaders()}
+        return response.status, payload, out_headers
+    finally:
+        conn.close()
 
 
 # -- synthetic DEX ---------------------------------------------------------
@@ -48,6 +76,7 @@ class DexBuilder:
         self.fields: list[tuple[int, int, int]] = []
         self.methods: list[tuple[int, int, int]] = []
         self.classes: list[dict] = []
+        self.code_items: list[tuple[int, bytes, int, int, int]] = []
 
     def _string(self, value: str) -> int:
         if value not in self.strings:
@@ -85,6 +114,7 @@ class DexBuilder:
         instance_fields: list[tuple[str, str, int]] | None = None,
         direct_methods: list[tuple[str, str, list[str], int]] | None = None,
         virtual_methods: list[tuple[str, str, list[str], int]] | None = None,
+        method_code: dict[str, bytes] | None = None,
     ) -> None:
         cls_idx = self._type(descriptor)
         sup_idx = self._type(superclass) if superclass else self.NO_INDEX
@@ -118,6 +148,7 @@ class DexBuilder:
                 "instance_fields": inf,
                 "direct_methods": dm,
                 "virtual_methods": vm,
+                "method_code": dict(method_code or {}),
             }
         )
 
@@ -129,13 +160,17 @@ class DexBuilder:
     def build(self) -> bytes:
         strings = self.strings
         types = self.types
-        # Fields and methods must be grouped by class for diff encoding to be monotonic.
+        # DEX IDs are globally sorted by owner, then name, then type/proto.
         field_order = sorted(range(len(self.fields)), key=lambda i: (self.fields[i][0], self.fields[i][2], self.fields[i][1]))
         field_remap = {old: new for new, old in enumerate(field_order)}
-        method_order = sorted(range(len(self.methods)), key=lambda i: (self.methods[i][0], self.methods[i][2], self.methods[i][1]))
+        method_order = sorted(range(len(self.methods)), key=lambda i: (self.methods[i][0], self.methods[i][2]))
         method_remap = {old: new for new, old in enumerate(method_order)}
         fields = [self.fields[i] for i in field_order]
         methods = [self.methods[i] for i in method_order]
+        data_off = (
+            0x70 + 4 * len(strings) + 4 * len(types) + 12 * len(self.protos)
+            + 8 * len(fields) + 8 * len(methods) + 32 * len(self.classes)
+        )
 
         # Clear section: string data first, then type lists, then class data.
         data = bytearray()
@@ -170,28 +205,7 @@ class DexBuilder:
 
         proto_param_offsets = [type_list(p[2]) for p in self.protos]
 
-        class_data_offsets: list[int] = []
-        interface_offsets: list[int] = []
-        for cls in self.classes:
-            interface_offsets.append(type_list(cls["interfaces"]))
-            off = len(data)
-            sf = [(field_remap[i], acc) for i, acc in cls["static_fields"]]
-            inf = [(field_remap[i], acc) for i, acc in cls["instance_fields"]]
-            dm = [(method_remap[i], acc) for i, acc in cls["direct_methods"]]
-            vm = [(method_remap[i], acc) for i, acc in cls["virtual_methods"]]
-            data.extend(uleb128(len(sf)) + uleb128(len(inf)) + uleb128(len(dm)) + uleb128(len(vm)))
-            for group in (sf, inf):
-                prev = 0
-                for idx, acc in group:
-                    data.extend(uleb128(idx - prev) + uleb128(acc))
-                    prev = idx
-            for group in (dm, vm):
-                prev = 0
-                for idx, acc in group:
-                    data.extend(uleb128(idx - prev) + uleb128(acc) + uleb128(0))
-                    prev = idx
-            class_data_offsets.append(off)
-        align4()
+        interface_offsets = [type_list(cls["interfaces"]) for cls in self.classes]
 
         string_ids_off = 0x70
         type_ids_off = string_ids_off + 4 * len(strings)
@@ -200,6 +214,44 @@ class DexBuilder:
         method_ids_off = field_ids_off + 8 * len(fields)
         class_defs_off = method_ids_off + 8 * len(methods)
         data_off = class_defs_off + 32 * len(self.classes)
+
+        # code_item offsets are absolute DEX offsets and must point to aligned
+        # structures outside class_data_item. Emit code before class data.
+        code_offsets: list[dict[str, int]] = []
+        for cls in self.classes:
+            by_name: dict[str, int] = {}
+            for old_idx, _access in cls["direct_methods"] + cls["virtual_methods"]:
+                name = strings[self.methods[old_idx][2]]
+                code = cls["method_code"].get(name, b"")
+                if code:
+                    align4()
+                    by_name[name] = data_off + len(data)
+                    data.extend(code)
+            code_offsets.append(by_name)
+
+        # class_data_item follows code items and encodes sorted method IDs.
+        class_data_offsets = []
+        for class_number, cls in enumerate(self.classes):
+            off = len(data)
+            sf = [(field_remap[i], acc) for i, acc in cls["static_fields"]]
+            inf = [(field_remap[i], acc) for i, acc in cls["instance_fields"]]
+            dm = sorted((method_remap[i], i, acc) for i, acc in cls["direct_methods"])
+            vm = sorted((method_remap[i], i, acc) for i, acc in cls["virtual_methods"])
+            data.extend(uleb128(len(sf)) + uleb128(len(inf)) + uleb128(len(dm)) + uleb128(len(vm)))
+            for group in (sf, inf):
+                prev = 0
+                for idx, acc in group:
+                    data.extend(uleb128(idx - prev) + uleb128(acc))
+                    prev = idx
+            for group in (dm, vm):
+                prev = 0
+                for method_idx, old_method_idx, acc in group:
+                    method_name = strings[self.methods[old_method_idx][2]]
+                    code_off = code_offsets[class_number].get(method_name, 0)
+                    data.extend(uleb128(method_idx - prev) + uleb128(acc) + uleb128(code_off))
+                    prev = method_idx
+            class_data_offsets.append(off)
+        align4()
 
         body = bytearray()
         for off in string_offsets:
@@ -269,6 +321,20 @@ def build_sample_dex() -> bytes:
             ("run", "V", [], ACC_PUBLIC),
             ("greet", "Ljava/lang/String;", ["Ljava/lang/String;", "I"], ACC_PUBLIC),
         ],
+        method_code={
+            "<init>": struct.pack("<4HII", 1, 1, 0, 0, 0, 1) + struct.pack("<H", 0x000E),
+            "helper": struct.pack("<4HII", 1, 1, 0, 0, 0, 1) + struct.pack("<H", 0x0011),
+            "run": struct.pack("<4HII", 1, 1, 0, 0, 0, 1) + struct.pack("<H", 0x000E),
+            # invoke-static {v2}, helper; move-result-object v0; return-object v0;
+            # handler: move-exception v0; return-object v0
+            "greet": (
+                struct.pack("<4HII", 3, 3, 1, 1, 0, 7)
+                + struct.pack("<7H", 0x1071, 1, 0x0002, 0x000C, 0x000F, 0x000D, 0x000F)
+                + b"\x00\x00"
+                + struct.pack("<IHH", 0, 3, 1)
+                + bytes((1, 0, 5))
+            ),
+        },
     )
     b.add_class("Lcom/example/widget/Bar;", source_file="Bar.java")
     return b.build()
@@ -288,6 +354,35 @@ def build_sample_apk(path: Path, extra_dex: bool = True) -> Path:
             )
             archive.writestr("classes2.dex", second.build())
         archive.writestr("AndroidManifest.xml", b"\x00not-a-real-manifest")
+    return path
+
+
+def build_trace_sample_apk(path: Path) -> Path:
+    """Build two DEX files with a concrete invoke edge from Caller to Target."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    caller = DexBuilder()
+    caller.add_class(
+        "Lcom/example/Caller;",
+        direct_methods=[("callTarget", "V", [], ACC_PUBLIC | ACC_STATIC)],
+        method_code={
+            "callTarget": struct.pack("<4HII", 0, 0, 0, 0, 0, 4)
+            + struct.pack("<4H", 0x0071, 1, 0, 0x000E),
+        },
+    )
+    target_class = caller._type("Lcom/example/Target;")
+    target_proto = caller._proto("V", [])
+    target_name = caller._string("work")
+    caller.methods.append((target_class, target_proto, target_name))
+
+    target = DexBuilder()
+    target.add_class(
+        "Lcom/example/Target;",
+        direct_methods=[("work", "V", [], ACC_PUBLIC | ACC_STATIC)],
+        method_code={"work": struct.pack("<4HII", 0, 0, 0, 0, 0, 1) + struct.pack("<H", 0x000E)},
+    )
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("classes.dex", caller.build())
+        archive.writestr("classes2.dex", target.build())
     return path
 
 
@@ -317,6 +412,7 @@ CREATE TABLE chat (
 CREATE TABLE message (
     _id INTEGER PRIMARY KEY,
     chat_row_id INTEGER,
+    key_id TEXT,
     from_me INTEGER DEFAULT 0,
     status INTEGER,
     timestamp INTEGER,
@@ -421,15 +517,15 @@ def make_msgstore(path: Path) -> Path:
         ],
     )
     conn.executemany(
-        "INSERT INTO message (_id, chat_row_id, from_me, status, timestamp, message_type, text_data, starred, sender_jid_row_id) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO message (_id, chat_row_id, key_id, from_me, status, timestamp, message_type, text_data, starred, sender_jid_row_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
-            (101, 10, 1, 13, 1700000000000, 0, "hello from me", 0, None),
-            (102, 10, 0, 0, 1700000005000, 0, "reply with 100% _match_", 1, 1),
-            (103, 10, 0, 0, 1700000010000, 1, None, 0, 1),
-            (201, 11, 0, 0, 1690000000000, 0, "group message", 0, 1),
-            (202, 11, 0, 0, 1690000005000, 20, None, 0, 1),
-            (301, 13, 1, 13, 1695000000000, 5, "unlabelled type", 0, None),
+            (101, 10, "msg-101", 1, 13, 1700000000000, 0, "hello from me", 0, None),
+            (102, 10, "msg-102", 0, 0, 1700000005000, 0, "reply with 100% _match_", 1, 1),
+            (103, 10, "msg-103", 0, 0, 1700000010000, 1, None, 0, 1),
+            (201, 11, "msg-201", 0, 0, 1690000000000, 0, "group message", 0, 1),
+            (202, 11, "msg-202", 0, 0, 1690000005000, 20, None, 0, 1),
+            (301, 13, "msg-301", 1, 13, 1695000000000, 5, "unlabelled type", 0, None),
         ],
     )
     conn.execute(
@@ -597,11 +693,13 @@ class FakeRoot:
         pm_users_output: str | None = None,
         probe_output: str | None = None,
         pm_paths: dict[int, str] | None = None,
+        command_outputs: dict[str, Any] | None = None,
     ):
         self.calls: list[str] = []
         self.available_root = available
         self.copy_map = dict(copy_map or {})
         self.files: dict[str, bytes] = {}
+        self.command_outputs: dict[str, Any] = dict(command_outputs or {})
         self.remote_dir = "/data/local/tmp/irisw"
         self.ps_output = PS_OUTPUT if ps_output is None else ps_output
         self.dumpsys_output = DUMPSYS_OUTPUT if dumpsys_output is None else dumpsys_output
@@ -615,6 +713,11 @@ class FakeRoot:
         self.calls.append(command)
         if not self.available_root:
             return CommandResult(1, "", "permission denied")
+        if command in self.command_outputs:
+            output = self.command_outputs[command]
+            if isinstance(output, CommandResult):
+                return output
+            return CommandResult(0, str(output), "")
         if command == "id -u":
             return CommandResult(0, "0\n", "")
         if command.startswith("ps -A"):
@@ -859,6 +962,9 @@ class FakeRuntime:
     def hook_events(self, hook_id: int | None = None, limit: int = 100) -> list[dict]:
         events = [e for e in self.events if hook_id is None or e.get("hookId") == hook_id]
         return events[-limit:]
+
+    def hook_event_count(self, hook_id: int | None = None) -> int:
+        return sum(1 for e in self.events if hook_id is None or e.get("hookId") == hook_id)
 
     def objects_list(self) -> dict:
         self._require()

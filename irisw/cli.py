@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import signal
 import sys
 from pathlib import Path
 from typing import Any, Optional
 
 from .config import DEFAULT_HOST, DEFAULT_PORT, PACKAGE, TOOL_NAME, VERSION, Paths
+from .daemon import DaemonError, live_state, request as daemon_request, spawn_daemon, status_payload, stop_daemon
 from .features import DatabaseError
+from .patches import PatchError
 from .root import RootError
 from .runtime import RuntimeFailure
 from .server import serve
@@ -58,11 +61,19 @@ def cmd_doctor(svc: IrisW, args: argparse.Namespace) -> int:
     facts["runtime"] = svc.runtime_status()
     facts["snapshots"] = {key: svc.db.snapshot_info(key) for key in svc.db.db_files}
     facts["dex"] = svc.dex_status()
+    gate_wanted = bool(args.gate or args.tdx_log or args.patches_file)
+    if gate_wanted:
+        try:
+            facts["gate"] = svc.build_gate(tdx_log_path=args.tdx_log, patches_file=args.patches_file)
+        except Exception as exc:
+            facts["gate"] = {"ok": False, "error": str(exc), "attention": ["gate"], "unknown": [], "checks": {}}
     bundle = Path(svc.runtime_status().get("agent_bundle", ""))
     facts["agent_bundle_bytes"] = bundle.stat().st_size if bundle.is_file() else None
     facts["paths"] = svc.paths.as_dict()
     if args.json:
         _print_json(facts)
+        if gate_wanted and not facts["gate"].get("ok"):
+            return 1
         return 0
     device = facts["device"]
     package = facts["package"]
@@ -79,9 +90,22 @@ def cmd_doctor(svc: IrisW, args: argparse.Namespace) -> int:
     print(f"device: {device.get('manufacturer', '?')} {device.get('model', '')} android {device.get('android', '?')} sdk {device.get('sdk', '?')}")
     print(f"kernel: {device.get('kernel', 'n/a')}")
     print(f"root manager: {device.get('root_manager', 'n/a')} selinux: {device.get('selinux', 'n/a')}")
-    snap = ", ".join(f"{k}={'yes' if v.get('exists') else 'no'}" for k, v in facts["snapshots"].items())
+    snap = ", ".join(f"{k}={'yes' if v.get('exists') else 'no'}" for k, v in facts["snapshots"].items() if not v.get("optional") or v.get("exists"))
     print(f"snapshots: {snap}")
+    if "gate" in facts:
+        gate = facts["gate"]
+        print(f"gate: {'ok' if gate.get('ok') else 'attention needed'}")
+        for name, item in (gate.get("checks") or {}).items():
+            state = item.get("state") or "unknown"
+            mark = "ok" if item.get("ok") is True else ("!!" if item.get("ok") is False else "--")
+            print(f"[{mark}] {name}: {state}" + (f" ({item.get('error')})" if item.get("error") else ""))
+        if gate.get("attention"):
+            print("attention: " + ", ".join(gate["attention"]))
+        if gate.get("unknown"):
+            print("unknown: " + ", ".join(gate["unknown"]))
     print(f"home: {svc.paths.home}")
+    if gate_wanted and not facts["gate"].get("ok"):
+        return 1
     return 0
 
 
@@ -96,12 +120,109 @@ def cmd_targets(svc: IrisW, args: argparse.Namespace) -> int:
 
 
 def cmd_serve(svc: IrisW, args: argparse.Namespace) -> int:
-    serve(svc, host=args.host, port=args.port, quiet=args.quiet)
+    if getattr(args, "daemon_child", False):
+        def _terminate(signum, frame):
+            raise KeyboardInterrupt
+
+        try:
+            signal.signal(signal.SIGTERM, _terminate)
+        except (ValueError, OSError):
+            pass
+        serve(
+            svc,
+            host=args.host,
+            port=args.port,
+            quiet=args.quiet,
+            token=args.token,
+            state_file=svc.paths.serve_state,
+        )
+        return 0
+    if getattr(args, "stop", False):
+        _print_json(stop_daemon(svc.paths))
+        return 0
+    if getattr(args, "daemon", False):
+        state = spawn_daemon(svc.paths, args, host=args.host, port=args.port, token=args.token)
+        _print_json(
+            {
+                "running": True,
+                "pid": state.get("pid"),
+                "url": state.get("url"),
+                "token": state.get("token"),
+                "state_file": str(svc.paths.serve_state),
+                "log": str(svc.paths.serve_log),
+            }
+        )
+        return 0
+    serve(svc, host=args.host, port=args.port, quiet=args.quiet, token=args.token)
     return 0
+
+
+def cmd_session(svc: IrisW, args: argparse.Namespace) -> int:
+    action = args.session_action
+    if action == "status":
+        _print_json(status_payload(svc.paths, include_token=bool(getattr(args, "show_token", False))))
+        return 0
+    if action == "stop":
+        _print_json(stop_daemon(svc.paths))
+        return 0
+    if action == "detach":
+        state = live_state(svc.paths)
+        if not state:
+            _print_json({"detached": False, "daemon": None, "reason": "no daemon running"})
+            return 0
+        result = daemon_request(state, "POST", "/api/runtime/detach", {})
+        _print_json({"daemon": {"pid": state.get("pid"), "url": state.get("url")}, "result": result})
+        return 0
+    if action == "attach":
+        state = live_state(svc.paths)
+        spawned = False
+        if not state:
+            state = spawn_daemon(svc.paths, args, host=args.host, port=args.port, token=args.token)
+            spawned = True
+        result = daemon_request(state, "POST", "/api/runtime/attach", {"pid": args.pid})
+        _print_json(
+            {
+                "daemon": {"pid": state.get("pid"), "url": state.get("url"), "started": spawned},
+                "result": result,
+            }
+        )
+        return 0
+    return 0
+
+
+def _daemon_or_none(svc: IrisW, args: argparse.Namespace) -> Optional[dict]:
+    if getattr(args, "local", False):
+        return None
+    return live_state(svc.paths)
 
 
 def cmd_runtime(svc: IrisW, args: argparse.Namespace) -> int:
     action = args.action
+    state = _daemon_or_none(svc, args)
+    if state is not None:
+        if action == "status":
+            _print_json(daemon_request(state, "GET", "/api/runtime/status"))
+        elif action == "attach":
+            _print_json(daemon_request(state, "POST", "/api/runtime/attach", {"pid": args.pid}, timeout=max(30.0, float(args.timeout)) if hasattr(args, "timeout") else 30.0))
+        elif action == "detach":
+            _print_json(daemon_request(state, "POST", "/api/runtime/detach", {}))
+        elif action == "call":
+            _print_json(
+                daemon_request(
+                    state,
+                    "POST",
+                    "/api/runtime/call",
+                    {"method": args.method, "params": _parse_params(args.params), "timeout": args.timeout},
+                    timeout=float(args.timeout) + 10.0,
+                )
+            )
+        elif action == "ping":
+            _print_json(daemon_request(state, "POST", "/api/runtime/ping", {}))
+        elif action == "info":
+            _print_json(daemon_request(state, "GET", "/api/runtime/info"))
+        elif action == "selftest":
+            _print_json(daemon_request(state, "POST", "/api/runtime/selftest", {}, timeout=60.0))
+        return 0
     if action == "status":
         _print_json(svc.runtime_status())
     elif action == "attach":
@@ -116,6 +237,57 @@ def cmd_runtime(svc: IrisW, args: argparse.Namespace) -> int:
         _print_json(svc.runtime_info())
     elif action == "selftest":
         _print_json(svc.runtime_selftest())
+    return 0
+
+
+def cmd_patches(svc: IrisW, args: argparse.Namespace) -> int:
+    action = args.patches_action
+    if action == "list":
+        _print_json(svc.patches_list())
+    elif action == "show":
+        _print_json(svc.patches_show(args.id))
+    elif action == "import":
+        _print_json(svc.patches_import(args.path, replace=args.replace))
+    elif action == "export":
+        _print_json(svc.patches_export(args.id, args.output))
+    elif action == "diff":
+        _print_json(svc.patches_diff(args.left, args.right))
+    elif action == "validate":
+        result = svc.patches_validate(args.id)
+        _print_json(result)
+        return 0 if result.get("resolvable") else 1
+    elif action == "enable":
+        _print_json(svc.patches_set_enabled(args.id, True))
+    elif action == "disable":
+        _print_json(svc.patches_set_enabled(args.id, False))
+    elif action == "unit-enable":
+        _print_json(svc.patches_set_unit_enabled(args.id, args.index, True))
+    elif action == "unit-disable":
+        _print_json(svc.patches_set_unit_enabled(args.id, args.index, False))
+    elif action == "remove":
+        _print_json(svc.patches_remove(args.id))
+    return 0
+
+
+def cmd_tdxlog(svc: IrisW, args: argparse.Namespace) -> int:
+    action = args.tdxlog_action
+    if action == "import":
+        result = svc.tdx_log_import(
+            args.path,
+            marker=args.marker,
+            limit=args.limit,
+            since=args.since,
+            until=args.until,
+        )
+        if args.out:
+            fmt = "csv" if args.format == "csv" else "json"
+            exported = svc.tdx_log_export(args.out, fmt=fmt, path=args.path, marker=args.marker)
+            result = {**result, "exported": exported}
+        _print_json(result)
+    elif action == "summary":
+        _print_json(svc.tdx_log_summary())
+    elif action == "export":
+        _print_json(svc.tdx_log_export(args.out, fmt=args.format, path=args.path, marker=args.marker))
     return 0
 
 
@@ -147,11 +319,16 @@ def cmd_messaging(svc: IrisW, args: argparse.Namespace) -> int:
     elif action == "messages":
         _print_json(
             svc.messaging_messages(
-                chat_id=args.chat_id, query=args.query, limit=args.limit, offset=args.offset, order=args.order
+                chat_id=args.chat_id, query=args.query, limit=args.limit, offset=args.offset, order=args.order,
+                include_text=args.include_text,
             )
         )
     elif action == "message":
-        _print_json(svc.messaging_message(args.id))
+        _print_json(svc.messaging_message(args.id, include_text=args.include_text))
+    elif action == "report":
+        message_id = getattr(args, "id", None)
+        key_id = getattr(args, "key_id", None)
+        _print_json(svc.messaging.message_report(message_id=message_id, key_id=key_id, include_text=args.include_text))
     elif action == "calls":
         _print_json(svc.messaging_calls(limit=args.limit))
     return 0
@@ -217,6 +394,14 @@ def cmd_classes(svc: IrisW, args: argparse.Namespace) -> int:
         _print_json(svc.classes_inspect(args.name, source=args.source))
     elif args.classes_action == "loaded":
         _print_json(svc.classes_loaded(prefix=args.prefix, limit=args.limit))
+    elif args.classes_action == "calls":
+        _print_json(svc.classes_calls(args.class_name, args.method, signature=args.signature, callee=args.callee))
+    elif args.classes_action == "trace":
+        _print_json(svc.classes_trace(args.class_name, args.method, signature=args.signature, depth=args.depth, max_nodes=args.max_nodes, callee=args.callee))
+    elif args.classes_action == "sinks":
+        _print_json(svc.classes_sinks(class_prefix=args.prefix, max_results=args.max_results, max_methods=args.max_methods, include_allocations=not args.no_allocations))
+    elif args.classes_action == "export":
+        _print_json(svc.classes_export(args.out, class_prefix=args.prefix, with_instructions=args.instructions, limit=args.limit))
     return 0
 
 
@@ -231,7 +416,10 @@ def cmd_report(svc: IrisW, args: argparse.Namespace) -> int:
         if args.out:
             Path(args.out).write_text(result["markdown"], encoding="utf-8")
             print(f"wrote {args.out}")
-        _print_json({key: value for key, value in result.items() if key not in ("markdown", "json")})
+        if getattr(args, "html_out", None):
+            Path(args.html_out).write_text(result["html"], encoding="utf-8")
+            print(f"wrote {args.html_out}")
+        _print_json({key: value for key, value in result.items() if key not in ("markdown", "html", "json")})
     elif args.report_action == "list":
         _print_json(svc.report_list())
     elif args.report_action == "get":
@@ -240,7 +428,24 @@ def cmd_report(svc: IrisW, args: argparse.Namespace) -> int:
 
 
 def cmd_logs(svc: IrisW, args: argparse.Namespace) -> int:
-    _print_json(svc.events_log(since=args.since, limit=args.limit, level=args.level, kind=args.kind))
+    _print_json(svc.events_log(since=args.since, limit=args.limit, level=args.level, kind=args.kind, offset=args.offset))
+    return 0
+
+def cmd_logcat(svc: IrisW, args: argparse.Namespace) -> int:
+    result = svc.logcat_import(
+        args.file,
+        pid=args.pid,
+        package=args.package,
+        since=args.since,
+        until=args.until,
+        include_lines=args.include_lines,
+    )
+    if args.out:
+        output = Path(args.out).expanduser().resolve()
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        result = {**result, "report_written": True}
+    _print_json(result)
     return 0
 
 
@@ -259,6 +464,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("doctor", help="check root, target package, injector, snapshots and runtime")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--gate", action="store_true", help="run the same-build gate (DEX, patches, hook markers, patch freshness)")
+    p.add_argument("--tdx-log", help="tdx.log path for the hook marker check (implies --gate)")
+    p.add_argument("--patches-file", help="remote patches.json path for the patch freshness check (implies --gate)")
     p.set_defaults(func=cmd_doctor)
 
     p = sub.add_parser("targets", help="list installed WhatsApp targets across Android users")
@@ -272,9 +480,28 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--host", default=DEFAULT_HOST)
     p.add_argument("--port", type=int, default=DEFAULT_PORT)
     p.add_argument("--quiet", action="store_true")
+    p.add_argument("--token", default=None, help="fixed API token (default: $IRISW_TOKEN or a random per-process token)")
+    p.add_argument("--daemon", action="store_true", help="run in the background and write $IRISW_HOME/serve.json")
+    p.add_argument("--daemon-child", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--stop", action="store_true", help="stop the background server recorded in serve.json")
     p.set_defaults(func=cmd_serve)
 
+    p = sub.add_parser("session", help="background server and shared runtime session")
+    ss0 = p.add_subparsers(dest="session_action", required=True)
+    a = ss0.add_parser("status")
+    a.add_argument("--show-token", action="store_true", help="include the API token in the output")
+    a.set_defaults(func=cmd_session)
+    a = ss0.add_parser("attach")
+    a.add_argument("--pid", type=int)
+    a.add_argument("--host", default=DEFAULT_HOST)
+    a.add_argument("--port", type=int, default=DEFAULT_PORT)
+    a.add_argument("--token", default=None)
+    a.set_defaults(func=cmd_session)
+    ss0.add_parser("detach").set_defaults(func=cmd_session)
+    ss0.add_parser("stop").set_defaults(func=cmd_session)
+
     p = sub.add_parser("runtime", help="attach, detach and call the in-process agent")
+    p.add_argument("--local", action="store_true", help="use this process instead of a running daemon")
     rs = p.add_subparsers(dest="action", required=True)
     rs.add_parser("status").set_defaults(func=cmd_runtime)
     a = rs.add_parser("attach")
@@ -335,9 +562,17 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--limit", type=int, default=50)
     a.add_argument("--offset", type=int, default=0)
     a.add_argument("--order", default="newest")
+    a.add_argument("--include-text", action="store_true", help="include message text (raw private content)")
     a.set_defaults(func=cmd_messaging)
     a = ms.add_parser("message")
     a.add_argument("id", type=int)
+    a.add_argument("--include-text", action="store_true", help="include message text (raw private content)")
+    a.set_defaults(func=cmd_messaging)
+    a = ms.add_parser("report")
+    selector = a.add_mutually_exclusive_group(required=True)
+    selector.add_argument("--id", type=int)
+    selector.add_argument("--key-id")
+    a.add_argument("--include-text", action="store_true", help="include message text (raw private content)")
     a.set_defaults(func=cmd_messaging)
     a = ms.add_parser("calls")
     a.add_argument("--limit", type=int, default=50)
@@ -415,6 +650,90 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--prefix", help="class name prefix (default: target package)")
     a.add_argument("--limit", type=int, default=1000)
     a.set_defaults(func=cmd_classes)
+    for action in ("calls", "trace"):
+        a = cs.add_parser(action)
+        a.add_argument("class_name")
+        a.add_argument("method")
+        a.add_argument("--signature", help="exact DEX method signature, e.g. method(java.lang.String)void")
+        a.add_argument("--callee", help="case-insensitive callee signature filter")
+        if action == "trace":
+            a.add_argument("--depth", type=int, default=2)
+            a.add_argument("--max-nodes", type=int, default=60)
+        a.set_defaults(func=cmd_classes)
+    a = cs.add_parser("sinks")
+    a.add_argument("--prefix", help="only scan class names with this prefix")
+    a.add_argument("--max-results", type=int, default=100)
+    a.add_argument("--max-methods", type=int, default=20000)
+    a.add_argument("--no-allocations", action="store_true")
+    a.set_defaults(func=cmd_classes)
+    a = cs.add_parser("export")
+    a.add_argument("out", help="JSONL output path")
+    a.add_argument("--prefix")
+    a.add_argument("--instructions", action="store_true", help="include decoded instruction records")
+    a.add_argument("--limit", type=int)
+    a.set_defaults(func=cmd_classes)
+
+    p = sub.add_parser("logcat", help="import an existing local logcat file for filtered offline triage")
+    ls = p.add_subparsers(dest="logcat_action", required=True)
+    a = ls.add_parser("import")
+    a.add_argument("file")
+    a.add_argument("--pid", type=int)
+    a.add_argument("--package", help="filter lines by package/process text")
+    a.add_argument("--since", help="ISO/time substring lower-bound filter")
+    a.add_argument("--until", help="ISO/time substring upper-bound filter")
+    a.add_argument("--out", help="write a redacted JSON report; input is never modified")
+    a.add_argument("--include-lines", action="store_true", help="include matching log text (may contain private data)")
+    a.set_defaults(func=cmd_logcat)
+
+    p = sub.add_parser("patches", help="FlexDroid patch bundles: validate units against the DEX index")
+    pa = p.add_subparsers(dest="patches_action", required=True)
+    pa.add_parser("list").set_defaults(func=cmd_patches)
+    a = pa.add_parser("show")
+    a.add_argument("id")
+    a.set_defaults(func=cmd_patches)
+    a = pa.add_parser("import")
+    a.add_argument("path")
+    a.add_argument("--replace", action="store_true", help="replace an existing patch with the same id")
+    a.set_defaults(func=cmd_patches)
+    a = pa.add_parser("export")
+    a.add_argument("id")
+    a.add_argument("output")
+    a.set_defaults(func=cmd_patches)
+    a = pa.add_parser("diff")
+    a.add_argument("left", help="patch id or JSON file path")
+    a.add_argument("right", help="patch id or JSON file path")
+    a.set_defaults(func=cmd_patches)
+    a = pa.add_parser("validate")
+    a.add_argument("id", nargs="?")
+    a.set_defaults(func=cmd_patches)
+    for name in ("enable", "disable", "remove"):
+        a = pa.add_parser(name)
+        a.add_argument("id")
+        a.set_defaults(func=cmd_patches)
+    for name in ("unit-enable", "unit-disable"):
+        a = pa.add_parser(name)
+        a.add_argument("id")
+        a.add_argument("index", type=int)
+        a.set_defaults(func=cmd_patches)
+
+    p = sub.add_parser("tdx-log", aliases=["tdxlog"], help="parse tdx.log hook evidence, marker counts and build hints")
+    tl = p.add_subparsers(dest="tdxlog_action", required=True)
+    a = tl.add_parser("import")
+    a.add_argument("path")
+    a.add_argument("--marker")
+    a.add_argument("--limit", type=int, default=500)
+    a.add_argument("--since")
+    a.add_argument("--until")
+    a.add_argument("--out", help="also export matched entries to this path")
+    a.add_argument("--format", default="json", choices=["json", "csv"])
+    a.set_defaults(func=cmd_tdxlog)
+    tl.add_parser("summary").set_defaults(func=cmd_tdxlog)
+    a = tl.add_parser("export")
+    a.add_argument("out")
+    a.add_argument("--format", default="json", choices=["json", "csv"])
+    a.add_argument("--path", help="tdx.log source (default: last imported source)")
+    a.add_argument("--marker")
+    a.set_defaults(func=cmd_tdxlog)
 
     p = sub.add_parser("compat", help="evaluate version anchors against this build")
     p.add_argument("--live", action="store_true")
@@ -424,16 +743,18 @@ def build_parser() -> argparse.ArgumentParser:
     rs2 = p.add_subparsers(dest="report_action", required=True)
     a = rs2.add_parser("generate")
     a.add_argument("--out", help="also write the Markdown report to this path")
+    a.add_argument("--html-out", help="also write the self-contained HTML report to this path")
     a.set_defaults(func=cmd_report)
     rs2.add_parser("list").set_defaults(func=cmd_report)
     a = rs2.add_parser("get")
     a.add_argument("id")
-    a.add_argument("--format", default="json", choices=["json", "md"])
+    a.add_argument("--format", default="json", choices=["json", "md", "html"])
     a.set_defaults(func=cmd_report)
 
     p = sub.add_parser("logs", help="event log")
     p.add_argument("--since", type=int, default=0)
     p.add_argument("--limit", type=int, default=100)
+    p.add_argument("--offset", type=int, default=0)
     p.add_argument("--level", choices=["info", "error"])
     p.add_argument("--kind")
     p.set_defaults(func=cmd_logs)
@@ -455,7 +776,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             user_id=args.user,
         )
         return args.func(svc, args)
-    except (RuntimeFailure, DatabaseError, RootError, ValueError, LookupError, FileNotFoundError) as exc:
+    except (RuntimeFailure, DatabaseError, RootError, PatchError, DaemonError, ValueError, LookupError, FileNotFoundError, OSError) as exc:
         sys.stderr.write(f"error: {exc}\n")
         return 2
     except KeyboardInterrupt:

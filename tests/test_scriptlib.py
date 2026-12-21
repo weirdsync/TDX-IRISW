@@ -234,6 +234,60 @@ class EngineTests(unittest.TestCase):
         with self.assertRaises(ScriptError):
             self.engine.run(too_many)
 
+    def test_wait_for_poll_and_static_predicates(self):
+        calls = {"n": 0}
+
+        def probe(params):
+            calls["n"] += 1
+            return {"n": calls["n"], "ready": calls["n"] >= 3, "label": params.get("label")}
+
+        engine = ScriptEngine(providers={"probe": probe}, builtin_dir=self.builtin, user_dir=self.user, events=self.events)
+        result = engine.run(
+            {
+                "steps": [
+                    {"op": "set", "value": "polled", "as": "tag"},
+                    {
+                        "op": "wait_for",
+                        "poll": {"op": "probe", "label": "{{tag}}"},
+                        "until": {"equals": ["{{value.ready}}", True]},
+                        "interval": 0.02,
+                        "timeout": 1,
+                        "as": "waited",
+                    },
+                    {"op": "wait_for", "value": "done", "until": {"equals": ["{{value}}", "done"], "notNull": "{{value}}"}},
+                    {"op": "wait_for", "value": [1, 2, 3], "until": {"contains": {"value": "{{value}}", "item": 2, "count": 3}}},
+                ]
+            }
+        )
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["vars"]["waited"]["attempts"], 3)
+        self.assertEqual(result["vars"]["waited"]["value"], {"n": 3, "ready": True, "label": "polled"})
+
+        timeout = engine.run(
+            {
+                "steps": [
+                    {
+                        "op": "wait_for",
+                        "poll": {"op": "probe"},
+                        "until": {"equals": ["{{value.n}}", 99]},
+                        "interval": 0.02,
+                        "timeout": 0.1,
+                    }
+                ]
+            }
+        )
+        self.assertFalse(timeout["ok"])
+        self.assertIn("wait_for timed out", timeout["error"])
+        self.assertIn("assert equals failed", timeout["error"])
+
+        missing = engine.run({"steps": [{"op": "wait_for", "timeout": 0.1}]})
+        self.assertFalse(missing["ok"])
+        self.assertIn("needs an until predicate", missing["error"])
+
+        bad_poll = engine.run({"steps": [{"op": "wait_for", "poll": {"op": "nope"}, "until": {"truthy": True}}]})
+        self.assertFalse(bad_poll["ok"])
+        self.assertIn("unknown op: nope", bad_poll["error"])
+
     def test_storage_list_get_save_delete(self):
         (self.builtin / "alpha.json").write_text(
             json.dumps({"name": "Alpha", "description": "built in", "tags": ["t"], "steps": [{"op": "echo"}]}),

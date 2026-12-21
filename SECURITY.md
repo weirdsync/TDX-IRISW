@@ -6,14 +6,16 @@ TDX-IRISW is a local inspection tool for rooted Android devices and data you own
 
 ## Properties
 
-- **Network:** HTTP binds to `127.0.0.1` by default and has no authentication. Anyone who can reach the port can drive the full API, including SQL queries, plugin loading, and runtime calls. Keep it on loopback. The agent backchannel listens on an ephemeral loopback port and requires a random 32-hex token in its hello line.
+- **Network:** HTTP binds to `127.0.0.1` by default. Every `/api/*` request must carry the per-process `X-IRISW-Token` header (random `secrets.token_urlsafe(32)` unless fixed with `--token` or `IRISW_TOKEN`); the dashboard receives it through a `<meta name="irisw-token">` tag injected into `index.html`. Cross-origin `POST`/`PUT`/`DELETE` requests are rejected with 403 and `POST` bodies must be `application/json`. Anyone who can read the token or the server's stdout can still drive the full API, so keep it on loopback. The agent backchannel listens on an ephemeral loopback port and requires a random 32-hex token in its hello line.
 - **Attach token:** generated for each attach with `secrets.token_hex(16)`. It is stripped from runtime status, overview, events, and report data. It is passed to the agent through an environment/bootstrap value and is in injector process memory while attached.
 - **Injector integrity:** `frida-inject` 17.32.1 comes from the official Frida release. Setup checks SHA-256 before staging, stages it with `su` as `0755`, and hashes it again on device. A mismatch aborts setup.
-- **Snapshots:** copies only, never live files. Every read-only connection sets `PRAGMA query_only=ON` and installs a SQLite authorizer that permits only SELECT, READ, FUNCTION, RECURSIVE, and a fixed list of read-only PRAGMAs. Writes, DDL, ATTACH, and transactions fail inside SQLite.
-- **Reports:** profile identifiers are replaced with presence flags and attach tokens are omitted. Raw snapshots, SQL results, and query output still contain personal data.
+- **Snapshots:** copies only, never live files. `msgstore.db` and `wa.db` are required; optional databases (`companion_devices`, `axolotl`, `stickers`, `emoji`, `business`) are copied only when present. Every read-only connection sets `PRAGMA query_only=ON` and installs a SQLite authorizer that permits only SELECT, READ, FUNCTION, RECURSIVE, and a fixed list of read-only PRAGMAs. Writes, DDL, ATTACH, and transactions fail inside SQLite.
+- **Reports:** profile identifiers are replaced with presence flags and attach tokens are omitted. JSON, Markdown, and self-contained HTML reports are kept up to the newest 100 reports; older ones are pruned. Raw snapshots, SQL results, and query output still contain personal data.
+- **Daemon state:** `serve --daemon` writes pid, loopback URL, and the API token to `$IRISW_HOME/serve.json` created with mode `0600` and replaced atomically. The state file is cleared on clean shutdown. Anyone who can read it or the server log can drive the API, so keep the home directory private.
+- **Patches and logs:** the patch store in `$IRISW_HOME/patches.json` and the cached `tdx.log` summary are local state; patch bundles are data only and never executed. `tdx.log` import reads a local file only, capped at 8 MiB, and the event log persists to `$IRISW_HOME/logs/events.jsonl` (rotated at 2 MiB).
 - **Plugins:** plugin code runs in the backend Python process with the backend user's permissions. Don't install plugins you haven't read.
 - **Dashboard:** assets are served under CSP `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'`, plus `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`. DOM output uses text nodes; there are no inline scripts or event handlers. Inline styles are allowed by `style-src`.
-- **Limits:** JSON uploads are capped at `MAX_UPLOAD_BYTES` (2 MiB); SQL results are row-limited with a query timeout; hook history and event buffers are bounded.
+- **Limits:** JSON uploads are capped at `MAX_UPLOAD_BYTES` (2 MiB); SQL results are row-limited with a query timeout; hook history, event buffers, reports, and `tdx.log` entries are bounded. Heavy endpoints (DEX scans, exports, gate, `tdx.log` import, reports) have per-process sliding-window rate limits and return `429 rate_limited`; read endpoints stay unlimited.
 
 ## Known risks
 
@@ -28,4 +30,4 @@ Report vulnerabilities privately through GitHub Security Advisories on `weirdsyn
 
 ## Supported versions
 
-Security fixes target the latest release on `main`. Version 0.2.0 was checked against WhatsApp 2.26.49.97 on Android 16 / SDK 36, arm64-v8a, including a clone under Android user 10. Non-default targets keep snapshots and caches under `targets/<package>.user<id>/`; user 0 keeps the original layout.
+Security fixes target the latest release on `main`. Version 0.3.0 was checked against WhatsApp 2.26.49.97 on Android 16 / SDK 36, arm64-v8a, including a clone under Android user 10. Non-default targets keep snapshots and caches under `targets/<package>.user<id>/`; user 0 keeps the original layout.

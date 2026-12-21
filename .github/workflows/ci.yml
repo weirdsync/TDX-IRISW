@@ -25,6 +25,9 @@ jobs:
       - name: Check dashboard JavaScript syntax
         run: for f in irisw/assets/web/*.js; do node --check "$f"; done
 
+      - name: Agent handler tests
+        run: node --test agents/test/*.test.mjs
+
       - name: Rebuild agent bundle
         working-directory: agents
         run: npm ci && npm run build

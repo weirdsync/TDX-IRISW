@@ -184,7 +184,7 @@ class ReportingTests(unittest.TestCase):
         self.tmp.cleanup()
 
     SAMPLE = {
-        "tool": {"name": "TDX-IRISW", "version": "0.2.0"},
+        "tool": {"name": "TDX-IRISW", "version": "0.3.0"},
         "generated_at": "2026-12-19T10:00:00Z",
         "device": {"root": True, "manufacturer": "TestVendor", "model": "TestModel", "android": "16", "sdk": "36", "kernel": "6.1", "root_manager": "KernelSU", "selinux": "Enforcing", "injector_present": "yes"},
         "package": {"package": "com.whatsapp", "version_name": "2.26.49.97", "version_code": 264909700, "min_sdk": 23, "target_sdk": 36, "uid": 10123},
@@ -210,7 +210,8 @@ class ReportingTests(unittest.TestCase):
         for needle in (
             "## Device", "TestVendor TestModel", "## Target package", "Version: 2.26.49.97 (code 264909700)",
             "State: attached to pid 16000 (arm64)", "A.m()", "Indexed 3 classes across 2 DEX files",
-            "`msgstore`: 123 bytes, 7 tables, read-only. message=6", "`wa`: no snapshot",
+            "`msgstore`: 123 bytes, 7 tables, state=snapshot, freshness=unknown, age=n/a, read-only. message=6",
+            "`wa`: no snapshot",
             "Messages: 6 (sent 2, received 4, starred 1)", "text=3", "Preferences readable: yes",
             "self_lid=yes", "Own activity: 2 sent, 4 received", "Database records: 2 items, 14.1 KB",
             "15.0 KB" if False else "Reference build: com.whatsapp 2.26.49.97 on Android 16",
@@ -256,7 +257,7 @@ class ReportingTests(unittest.TestCase):
         self.assertEqual(document["plugin_sections"][0]["plugin"], "runtime-notes")
         self.assertEqual(document["data"]["runtime"]["pid"], 16000)
 
-        second = generator.generate({"tool": {"name": "TDX-IRISW", "version": "0.2.0"}})
+        second = generator.generate({"tool": {"name": "TDX-IRISW", "version": "0.3.0"}})
         time_ids = sorted([first["id"], second["id"]])
         listing = generator.list()
         self.assertEqual([item["id"] for item in listing], sorted([first["id"], second["id"]], reverse=True))

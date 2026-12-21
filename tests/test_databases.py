@@ -2,6 +2,7 @@ import hashlib
 import sqlite3
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from tests.support import (
@@ -23,6 +24,7 @@ from irisw.features import (
     SnapshotMissing,
 )
 from irisw.features.database import json_safe, like_pattern, quote_identifier
+from irisw.root import RootError
 from irisw.features.media import file_kind
 from irisw.features.messaging import ms_to_iso, preview, type_label
 from irisw.features.profile import format_fallback_jid, normalize_jid, parse_prefs_xml
@@ -46,6 +48,20 @@ class DatabaseManagerTests(unittest.TestCase):
         self.db.close()
         self.tmp.cleanup()
 
+    def test_refresh_all_skips_absent_optional_databases(self):
+        results = self.db.refresh_all()
+        self.assertTrue(results["msgstore"]["exists"])
+        self.assertTrue(results["wa"]["exists"])
+        for optional in ("companion_devices", "axolotl", "stickers", "emoji", "business"):
+            self.assertTrue(results[optional].get("skipped"), results[optional])
+            self.assertFalse(self.db.snapshot_exists(optional))
+        # An optional database that appears on device is refreshed, not skipped.
+        make_wa(self.source / "stickers.db")
+        results = self.db.refresh_all()
+        self.assertTrue(results["stickers"]["exists"])
+        self.assertFalse(results["stickers"].get("skipped", False))
+        self.assertTrue(self.db.snapshot_exists("stickers"))
+
     def test_refresh_copies_main_and_wal(self):
         info = self.db.snapshot_info("msgstore")
         self.assertTrue(info["exists"])
@@ -56,6 +72,70 @@ class DatabaseManagerTests(unittest.TestCase):
         self.assertEqual(self.db.key_for("msgstore.db"), "msgstore")
         with self.assertRaises(DatabaseError):
             self.db.key_for("other")
+
+    def test_snapshot_freshness_is_persisted_and_stamped_on_reads(self):
+        info = self.db.snapshot_info("msgstore")
+        self.assertEqual(info["state"], "snapshot")
+        self.assertEqual(info["freshness"], "fresh")
+        self.assertIsInstance(info["refreshed_at"], float)
+        self.assertEqual(info["age_seconds"], 0)
+        result = self.db.query("msgstore", "SELECT COUNT(*) FROM message")
+        self.assertEqual(result["state"], "snapshot")
+        self.assertEqual(result["freshness"]["freshness"], "fresh")
+
+        reopened = DatabaseManager(self.data_dir, root=None, source_dir=str(self.source))
+        try:
+            reopened_info = reopened.snapshot_info("msgstore")
+            self.assertEqual(reopened_info["refreshed_at"], info["refreshed_at"])
+            self.assertEqual(reopened_info["state"], "snapshot")
+        finally:
+            reopened.close()
+
+    def test_failed_copy_leaves_previous_snapshot_intact(self):
+        before = self.db.snapshot_info("msgstore")
+        rows_before = self.db.query("msgstore", "SELECT COUNT(*) AS n FROM message")["rows"]
+        from irisw.features import database as database_module
+
+        def failing_copy(src, dst, *args, **kwargs):
+            Path(dst).write_bytes(b"partial")
+            raise OSError("simulated copy failure")
+
+        with mock.patch.object(database_module.shutil, "copyfile", side_effect=failing_copy):
+            with self.assertRaises(OSError):
+                self.db.refresh("msgstore")
+        after = self.db.snapshot_info("msgstore")
+        self.assertEqual(after["exists"], True)
+        self.assertEqual(after["refreshed_at"], before["refreshed_at"])
+        self.assertEqual(after["size_bytes"], before["size_bytes"])
+        self.assertEqual(self.db.query("msgstore", "SELECT COUNT(*) AS n FROM message")["rows"], rows_before)
+        self.assertFalse((self.data_dir / "msgstore.db.tmp").exists())
+        self.assertFalse((self.data_dir / "msgstore.db.tmp-wal").exists())
+
+    def test_quick_check_rejects_corrupt_source_and_keeps_old_snapshot(self):
+        before = self.db.snapshot_info("msgstore")
+        rows_before = self.db.query("msgstore", "SELECT COUNT(*) AS n FROM message")["rows"]
+        (self.source / "msgstore.db").write_bytes(b"this is not a sqlite database" * 64)
+        with self.assertRaises(DatabaseError) as ctx:
+            self.db.refresh("msgstore")
+        self.assertIn("verification failed", str(ctx.exception))
+        after = self.db.snapshot_info("msgstore")
+        self.assertEqual(after["refreshed_at"], before["refreshed_at"])
+        self.assertEqual(after["size_bytes"], before["size_bytes"])
+        self.assertEqual(self.db.query("msgstore", "SELECT COUNT(*) AS n FROM message")["rows"], rows_before)
+        self.assertEqual(list(self.data_dir.glob("msgstore.db.tmp*")), [])
+
+    def test_successful_refresh_replaces_snapshot_atomically(self):
+        before = self.db.snapshot_info("msgstore")
+        source_conn = sqlite3.connect(self.source / "msgstore.db")
+        try:
+            source_conn.execute("DELETE FROM message WHERE _id = 101")
+            source_conn.commit()
+        finally:
+            source_conn.close()
+        info = self.db.refresh("msgstore")
+        self.assertGreaterEqual(info["refreshed_at"], before["refreshed_at"])
+        self.assertEqual(self.db.query("msgstore", "SELECT COUNT(*) AS n FROM message")["rows"], [[5]])
+        self.assertEqual(list(self.data_dir.glob("*.tmp*")), [])
 
     def test_unknown_or_missing_snapshot(self):
         with self.assertRaises(DatabaseError):
@@ -102,7 +182,7 @@ class DatabaseManagerTests(unittest.TestCase):
         self.assertTrue(limited["truncated"])
         self.assertEqual(limited["limit"], 2)
         pragma = self.db.query("msgstore", "PRAGMA table_info(message)")
-        self.assertEqual([row[1] for row in pragma["rows"]][:3], ["_id", "chat_row_id", "from_me"])
+        self.assertEqual([row[1] for row in pragma["rows"]][:3], ["_id", "chat_row_id", "key_id"])
         with self.assertRaises(QueryRejected):
             self.db.query("msgstore", "   ")
         with self.assertRaises(QueryRejected):
@@ -196,8 +276,45 @@ class FeatureTests(unittest.TestCase):
     def test_refresh_through_root_and_contacts(self):
         self.assertEqual(self.db.snapshot_info("msgstore")["source"], "root:/data/user/0/com.whatsapp/databases/msgstore.db")
         self.assertTrue(self.db.snapshot_info("wa")["exists"])
-        # -wal does not exist in the fake root, so the command removes local leftovers.
-        self.assertTrue(any("rm -f" in call for call in self.root.calls))
+        # -wal does not exist in the fake root, so no stale sidecar is left behind.
+        self.assertFalse((self.db.data_dir / "msgstore.db-wal").exists())
+        self.assertFalse((self.db.data_dir / "msgstore.db-shm").exists())
+        self.assertEqual(list(self.db.data_dir.glob("*.tmp*")), [])
+
+    def test_root_refresh_rejects_corrupt_snapshot_and_keeps_old(self):
+        before = self.db.snapshot_info("msgstore")
+        rows_before = self.contacts.summary()["total"]
+        corrupt = self.dir / "corrupt.db"
+        corrupt.write_bytes(b"not sqlite at all" * 64)
+        self.root.copy_map["/data/user/0/com.whatsapp/databases/msgstore.db"] = str(corrupt)
+        with self.assertRaises(DatabaseError):
+            self.db.refresh("msgstore")
+        after = self.db.snapshot_info("msgstore")
+        self.assertEqual(after["refreshed_at"], before["refreshed_at"])
+        self.assertTrue(after["exists"])
+        self.assertEqual(self.contacts.summary()["total"], rows_before)
+        self.assertEqual(list(self.db.data_dir.glob("*.tmp*")), [])
+
+    def test_root_refresh_copy_failure_keeps_old(self):
+        before = self.db.snapshot_info("msgstore")
+        original = self.root.copy_to_workdir
+        calls = {"n": 0}
+
+        def failing(src, dest, mode=0o600):
+            calls["n"] += 1
+            raise RootError("simulated root copy failure")
+
+        self.root.copy_to_workdir = failing
+        try:
+            with self.assertRaises(RootError):
+                self.db.refresh("msgstore")
+        finally:
+            self.root.copy_to_workdir = original
+        self.assertGreaterEqual(calls["n"], 1)
+        after = self.db.snapshot_info("msgstore")
+        self.assertEqual(after["refreshed_at"], before["refreshed_at"])
+        self.assertTrue(self.contacts.summary()["total"] >= 3)
+        self.assertEqual(list(self.db.data_dir.glob("*.tmp*")), [])
 
         contacts = self.contacts.search()
         self.assertEqual(len(contacts), 3)
@@ -249,7 +366,7 @@ class FeatureTests(unittest.TestCase):
         self.assertEqual(alice_chat["message_count"], 3)
         self.assertEqual(alice_chat["unread_count"], 1)
         self.assertEqual(alice_chat["last_message_id"], 102)
-        self.assertEqual(alice_chat["last_preview"], "reply with 100% _match_")
+        self.assertEqual(alice_chat["last_preview"], "[text]")
         self.assertTrue(alice_chat["is_contact"])
         group = self.messaging.chats(kind="archived")["chats"][0]
         self.assertEqual(group["name"], "Project Group")
@@ -273,6 +390,8 @@ class FeatureTests(unittest.TestCase):
         self.assertEqual(messages["messages"][0]["type_label"], "image")
         self.assertTrue(messages["messages"][0]["has_media"])
         self.assertEqual(messages["messages"][0]["media_mime"], "image/jpeg")
+        self.assertEqual(messages["messages"][1]["text"], {"redacted": True, "length": 23})
+        self.assertEqual(self.messaging.messages(chat_id=10, include_text=True)["messages"][1]["text"], "reply with 100% _match_")
         oldest = self.messaging.messages(chat_id=10, order="oldest")["messages"]
         self.assertEqual([m["id"] for m in oldest], [101, 102, 103])
         # LIKE wildcards in the query are escaped.
@@ -286,15 +405,29 @@ class FeatureTests(unittest.TestCase):
         self.assertEqual([m["id"] for m in self.messaging.messages(starred=True)["messages"]], [102])
         self.assertEqual(self.messaging.messages(limit=1)["messages"][0]["id"], 103)
 
-        detail = self.messaging.message(102)
+        detail = self.messaging.message(102, include_text=True)
         self.assertEqual(detail["text"], "reply with 100% _match_")
         self.assertEqual(detail["quoted"]["text"], "hello from me")
         self.assertIsNone(detail["media"])
+        redacted = self.messaging.message_report(message_id=102)
+        self.assertEqual(redacted["text"], {"redacted": True, "length": 23})
+        self.assertEqual(redacted["state"], "snapshot")
+        self.assertNotIn("reply with", str(redacted))
+        raw = self.messaging.message_report(message_id=102, include_text=True)
+        self.assertEqual(raw["text"], "reply with 100% _match_")
+        by_key = self.messaging.message_report(key_id="msg-102")
+        self.assertEqual(by_key["message"]["_id"], 102)
         detail_media = self.messaging.message(103)
         self.assertEqual(detail_media["media"]["media_name"], "IMG-1.jpg")
+        self.assertEqual(detail_media["state"], "snapshot")
+        self.assertIn("age_seconds", detail_media["freshness"])
         self.assertEqual(self.messaging.message(101)["quoted"], None)
         with self.assertRaises(LookupError):
             self.messaging.message(9999)
+        with self.assertRaises(ValueError):
+            self.messaging.message_report()
+        with self.assertRaises(LookupError):
+            self.messaging.message_report(key_id="missing")
 
         calls = self.messaging.calls()
         self.assertTrue(calls["available"])
@@ -302,6 +435,100 @@ class FeatureTests(unittest.TestCase):
         self.assertEqual(calls["calls"][0]["name"], "Alice")
         self.assertTrue(calls["calls"][0]["video_call"])
         self.assertEqual(calls["calls"][0]["duration_seconds"], 42)
+
+    def test_message_child_table_correlation(self):
+        snapshot = self.db.snapshot_path("msgstore")
+        conn = sqlite3.connect(str(snapshot))
+        conn.executescript(
+            """
+            CREATE TABLE message_add_on (
+                _id INTEGER PRIMARY KEY,
+                chat_row_id INTEGER,
+                from_me INTEGER DEFAULT 0,
+                key_id TEXT,
+                sender_jid_row_id INTEGER,
+                parent_message_row_id INTEGER,
+                timestamp INTEGER,
+                status INTEGER,
+                message_add_on_type INTEGER
+            );
+            CREATE TABLE message_mentions (
+                _id INTEGER PRIMARY KEY,
+                message_row_id INTEGER,
+                jid_row_id INTEGER,
+                display_name TEXT,
+                mention_type INTEGER
+            );
+            CREATE TABLE message_ui_elements (
+                _id INTEGER PRIMARY KEY,
+                message_row_id INTEGER,
+                element_type INTEGER,
+                element_content TEXT
+            );
+            CREATE TABLE receipt_user (
+                _id INTEGER PRIMARY KEY,
+                message_row_id INTEGER,
+                receipt_user_jid_row_id INTEGER,
+                receipt_timestamp INTEGER,
+                read_timestamp INTEGER,
+                played_timestamp INTEGER
+            );
+            CREATE TABLE receipt_device (
+                _id INTEGER PRIMARY KEY,
+                message_row_id INTEGER,
+                receipt_device_jid_row_id INTEGER,
+                receipt_device_timestamp INTEGER,
+                primary_device_version TEXT
+            );
+            CREATE TABLE message_thumbnail (
+                message_row_id INTEGER,
+                thumbnail BLOB
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO message_add_on (_id, chat_row_id, from_me, parent_message_row_id, message_add_on_type) "
+            "VALUES (1, 10, 1, 103, 7)"
+        )
+        conn.execute("INSERT INTO message_mentions (_id, message_row_id, display_name) VALUES (1, 201, 'Alice')")
+        conn.execute("INSERT INTO receipt_user (_id, message_row_id, receipt_timestamp) VALUES (1, 102, 1700000006000)")
+        conn.execute("INSERT INTO receipt_device (_id, message_row_id, primary_device_version) VALUES (1, 102, '2.26.49.97')")
+        conn.execute("INSERT INTO message_thumbnail (message_row_id, thumbnail) VALUES (103, ?)", (b"x" * 64,))
+        conn.execute("INSERT INTO message_ui_elements (_id, message_row_id, element_type) VALUES (1, 103, 1)")
+        conn.commit()
+        conn.close()
+
+        summary = self.messaging.summary()
+        self.assertTrue(summary["child_tables"]["message_add_on"]["available"])
+        self.assertEqual(summary["child_tables"]["message_add_on"]["count"], 1)
+        self.assertEqual(summary["child_tables"]["receipt_user"]["count"], 1)
+        self.assertEqual(summary["child_tables"]["message_thumbnail"]["count"], 1)
+        self.assertEqual(summary["addons_by_type"], [{"addon_type": 7, "count": 1}])
+
+        media = self.messaging.message(103)
+        self.assertEqual(len(media["addons"]["rows"]), 1)
+        self.assertEqual(media["addon_type"], 7)
+        self.assertTrue(media["thumbnail"]["present"])
+        self.assertGreater(media["thumbnail"]["size_bytes"], 0)
+
+        quoted = self.messaging.message(102)
+        self.assertEqual(quoted["quoted"]["text"]["length"], len("hello from me"))
+        self.assertEqual(quoted["quoted_id"], None)
+        self.assertEqual(len(quoted["receipts"]["user"]["rows"]), 1)
+        self.assertEqual(len(quoted["receipts"]["device"]["rows"]), 1)
+
+        group = self.messaging.message(201)
+        self.assertEqual(len(group["mentions"]["rows"]), 1)
+        self.assertTrue(group["mentions"]["rows"][0]["display_name"]["redacted"])
+        with_text = self.messaging.message(201, include_text=True)
+        self.assertEqual(with_text["mentions"]["rows"][0]["display_name"], "Alice")
+
+        report = self.messaging.message_report(message_id=103)
+        self.assertEqual(report["anatomy"]["child_tables"]["addons"]["count"], 1)
+        self.assertEqual(report["anatomy"]["child_tables"]["ui_elements"]["count"], 1)
+        self.assertEqual(report["anatomy"]["addon_type"], 7)
+        self.assertEqual(report["anatomy"]["mention_count"], 0)
+        self.assertIsNone(report["anatomy"]["quoted_id"])
 
     def test_messaging_missing_snapshot(self):
         empty = DatabaseManager(self.dir / "empty", root=None, source_dir=str(self.dir / "missing"))

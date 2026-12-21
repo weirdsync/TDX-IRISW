@@ -69,7 +69,7 @@
         statEl('Injector', device ? (device.injector_present === 'yes' ? 'staged' : 'missing') : 'unknown',
           '/data/local/tmp/irisw/frida-inject', device && device.injector_present === 'yes' ? 'ok' : 'warn'),
         statEl('Snapshots', snapCount + ' / ' + Object.keys(snapshots).length,
-          snapCount ? 'read-only copies ready' : 'refresh to collect', snapCount === Object.keys(snapshots).length && snapCount > 0 ? 'ok' : 'warn')
+          snapCount ? Object.values(snapshots).filter(function (s) { return s.exists && s.freshness === 'stale'; }).length + ' stale; snapshots are not live' : 'refresh to collect', snapCount === Object.keys(snapshots).length && snapCount > 0 ? 'ok' : 'warn')
       ));
 
       const quick = h('div', { class: 'btn-row' });
@@ -149,13 +149,17 @@
           exists: s.exists,
           size_bytes: s.size_bytes,
           mtime: s.mtime,
+          freshness: s.freshness,
+          age_seconds: s.age_seconds,
         };
       });
-      const snapPanel = panelEl({ title: 'Snapshots', sub: 'Root-copied, read-only working copies', flush: true, class: 'span-2' },
+      const snapPanel = panelEl({ title: 'Snapshots', sub: 'Root-copied, read-only working copies. Snapshot state is not live.', flush: true, class: 'span-2' },
         snapRows.length
           ? tableEl([
               { key: 'database', label: 'Database', className: 'mono tight' },
               { key: 'exists', label: 'State', render: function (r) { return r.exists ? badge('ready', 'ok') : badge('missing', 'warn'); } },
+              { key: 'freshness', label: 'Freshness', render: function (r) { return r.exists ? badge(r.freshness || 'unknown', r.freshness === 'fresh' ? 'ok' : 'warn') : ''; } },
+              { key: 'age_seconds', label: 'Age', render: function (r) { return r.age_seconds === null || r.age_seconds === undefined ? '' : fmtSeconds(r.age_seconds); } },
               { key: 'size_bytes', label: 'Size', numeric: true, render: function (r) { return r.exists ? fmtBytes(r.size_bytes) : ''; } },
               { key: 'mtime', label: 'Copied', render: function (r) { return r.exists ? fmtEpochSec(r.mtime) : ''; } },
             ], snapRows)
@@ -263,7 +267,11 @@
         clearEl(content);
         const attached = !!status.attached;
         const hello = status.hello || {};
+        App.state.runtimePid = status.pid || null;
         const processes = pkgData && pkgData.processes ? pkgData.processes : [];
+        App.state.runtimeTarget = attached
+          ? ((status.hello && status.hello.processName) || (processes.find(function (p) { return String(p.pid) === String(status.pid); }) || {}).name || 'pid ' + status.pid)
+          : 'selected WhatsApp process';
 
         const pidSelect = h('select', { 'aria-label': 'Target process' },
           h('option', { value: '', selected: selectedPid === '' }, 'auto (prefer main process for selected target)'),
@@ -343,7 +351,8 @@
 
         const methodSelect = h('select', { 'aria-label': 'Agent method' },
           ['runtime.ping', 'runtime.info', 'runtime.javaStack', 'selftest.bundle', 'classes.exists', 'classes.inspect', 'classes.loaded',
-            'hooks.add', 'hooks.list', 'hooks.remove', 'hooks.clear', 'hooks.history', 'hooks.status', 'objects.list', 'objects.inspect', 'objects.clear']
+            'hooks.add', 'hooks.list', 'hooks.remove', 'hooks.clear', 'hooks.history', 'hooks.status', 'objects.list', 'objects.inspect', 'objects.clear',
+            'java.invoke', 'java.refs', 'java.release', 'java.clear']
             .map(function (m) { return h('option', { value: m, selected: m === callMethod }, m); }));
         methodSelect.addEventListener('change', function () { callMethod = methodSelect.value; });
         const paramsArea = h('textarea', { class: 'code', rows: 4, spellcheck: 'false', placeholder: '{"name": "android.os.Bundle", "methodNames": ["putString"]}' });
@@ -397,6 +406,7 @@
           ['hooks.history / status', 'verified', 'Bounded hook record history and counters.'],
           ['objects.list', 'verified', 'Lists captured this/argument references.'],
           ['objects.inspect', 'experimental', 'Field reading is disabled unless IRISW_EXPERIMENTAL_OBJECT_FIELDS=1; bridge field access SIGSEGVed this ART build.'],
+          ['java.invoke / refs / release / clear', 'experimental', 'Overload-checked constructor, static and instance calls with bounded object handles; fields are never read.'],
         ];
         const refPanel = panelEl({ title: 'Agent method reference', flush: true, class: 'span-full' },
           tableEl([
@@ -795,8 +805,8 @@
       const methodName = h('input', { type: 'text', value: 'putString', spellcheck: 'false', placeholder: 'putString', 'aria-label': 'Method name' });
       const mode = h('select', { 'aria-label': 'Hook mode' },
         h('option', { value: 'observe' }, 'observe (call original, record)'),
-        h('option', { value: 'skip' }, 'skip (return default value)'),
-        h('option', { value: 'crash' }, 'crash (throw JS error)'));
+        h('option', { value: 'skip' }, 'skip (behavior-changing: return default value)'),
+        h('option', { value: 'crash' }, 'crash (behavior-changing: throw in target)'));
       const argTypes = h('input', { type: 'text', spellcheck: 'false', placeholder: 'java.lang.String,java.lang.String', 'aria-label': 'Argument types' });
       const returnType = h('input', { type: 'text', spellcheck: 'false', placeholder: 'void', 'aria-label': 'Return type' });
       const maxHits = h('input', { type: 'number', min: '0', max: '500', value: '50', 'aria-label': 'Max hits' });
@@ -814,6 +824,7 @@
             className: className.value.trim(),
             methodName: methodName.value.trim(),
             mode: mode.value,
+            confirmCrash: mode.value === 'crash',
             captureStack: captureStack.checked,
             javaStack: javaStack.checked,
             captureThis: captureThis.checked,
@@ -825,7 +836,7 @@
           if (args.length) payload.argumentTypes = args;
           if (returnType.value.trim()) payload.returnType = returnType.value.trim();
           if (mode.value === 'crash' && crashMessage.value.trim()) payload.crashMessage = crashMessage.value.trim();
-          busy(installBtn, async function () {
+          const runInstall = function () { busy(installBtn, async function () {
             try {
               const r = await apiPost('/api/hooks/add', payload);
               toast('Hook #' + r.hook.id + ' installed: ' + r.hook.signature, 'ok');
@@ -834,13 +845,19 @@
               formError.textContent = errMessage(err);
               failToast(err, 'hooks.add');
             }
-          });
+          }); };
+          if (mode.value === 'crash') {
+            const target = App.state.runtimeTarget || 'selected WhatsApp process';
+            const signature = payload.methodName + '(' + (payload.argumentTypes || []).join(', ') + ')' + (payload.returnType || 'any return type');
+            if (!window.confirm('CRASH HOOK: this changes behavior and can terminate ' + target + '.\nTarget PID: ' + (App.state.runtimePid || 'unknown') + '\nMethod: ' + payload.className + '.' + signature + '\nRisk: behavior-changing; intentional exception in target process. Install?')) return;
+          }
+          runInstall();
         },
       }, 'Install hook');
 
       const formPanel = panelEl({
         title: 'Install hook',
-        sub: 'Overloads are resolved through Java.use wrapper metadata; constructors are rejected by the agent',
+        sub: 'observe forwards calls; skip changes behavior; crash intentionally throws in the target and requires confirmation. Strings/objects are redacted unless argument capture is enabled.',
       },
         h('div', { class: 'form-grid' },
           fieldEl('Class name', className, 'Fully qualified, for example android.os.Bundle'),

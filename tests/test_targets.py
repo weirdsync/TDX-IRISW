@@ -325,6 +325,7 @@ class TargetCliAndApiTests(unittest.TestCase):
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
                 data = json.dumps(body).encode("utf-8") if body is not None else None
                 headers = {"Content-Type": "application/json"} if body is not None else {}
+                headers["X-IRISW-Token"] = server.token
                 conn.request(method, path, body=data, headers=headers)
                 response = conn.getresponse()
                 payload = json.loads(response.read())

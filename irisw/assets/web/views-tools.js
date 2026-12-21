@@ -998,4 +998,562 @@
       await load(true);
     },
   };
+
+  /* ====================================================================== */
+  /* Patches                                                                */
+  /* ====================================================================== */
+
+  V.patches = {
+    title: 'Patches',
+    subtitle: 'FlexDroid patch bundles, DEX validation and the same-build gate',
+    group: 'Tools',
+    async render(view) {
+      clearEl(view);
+      const st = {
+        patches: [], storeFile: null, error: null, loading: false,
+        selectedId: null, detail: null, detailError: null, detailLoading: false,
+        validation: null, validationError: null, validating: false,
+        gate: null, gateError: null, gateBusy: false,
+      };
+      const listHost = h('div');
+      const detailHost = h('div');
+      const gateHost = h('div');
+
+      function statusTone(status) {
+        return status === 'ok' ? 'ok' : (status === 'disabled' ? 'warn' : 'bad');
+      }
+
+      function validationFor(index) {
+        if (!st.validation || !st.validation.units) return null;
+        return st.validation.units.find(function (u) { return u.index === index; }) || null;
+      }
+
+      function drawDetail() {
+        clearEl(detailHost);
+        if (!st.selectedId) {
+          detailHost.appendChild(panelEl({ title: 'Patch detail' },
+            emptyEl('No patch selected', 'Pick a patch to inspect its units, toggle patches or individual units, and validate them against the active DEX index.')));
+          return;
+        }
+        const row = st.patches.find(function (p) { return p.id === st.selectedId; });
+        const detail = st.detail;
+        const actions = [];
+        if (detail) {
+          actions.push(h('button', {
+            class: 'btn small' + (st.validating ? ' active' : ''), type: 'button', disabled: st.validating,
+            onclick: function (ev) {
+              busy(ev.currentTarget, async function () {
+                st.validating = true;
+                st.validationError = null;
+                try {
+                  const r = await apiGet('/api/patches/validate', { id: st.selectedId });
+                  const item = (r.patches || [])[0];
+                  st.validation = item || null;
+                  if (!item) st.validationError = new Error('patch did not validate');
+                } catch (err) {
+                  st.validation = null;
+                  st.validationError = err;
+                  failToast(err, 'patches.validate');
+                }
+                if (!view.isConnected) return;
+                st.validating = false;
+                drawDetail();
+              });
+            },
+          }, 'Validate against DEX'));
+          actions.push(h('button', {
+            class: 'btn small', type: 'button',
+            onclick: function (ev) {
+              busy(ev.currentTarget, async function () {
+                try {
+                  await apiPost(detail.enabled ? '/api/patches/disable' : '/api/patches/enable', { id: st.selectedId });
+                  toast((detail.enabled ? 'Disabled ' : 'Enabled ') + detail.name, 'ok');
+                  await loadList();
+                  await loadDetail(st.selectedId);
+                } catch (err) { failToast(err, 'patches.toggle'); }
+              });
+            },
+          }, detail.enabled ? 'Disable patch' : 'Enable patch'));
+          actions.push(h('button', {
+            class: 'btn small danger', type: 'button',
+            onclick: function () {
+              if (!window.confirm('Remove patch "' + detail.name + '" from the store?')) return;
+              busy(null, async function () {
+                try {
+                  await apiPost('/api/patches/remove', { id: st.selectedId });
+                  toast('Removed ' + detail.name, 'ok');
+                  st.selectedId = null;
+                  st.detail = null;
+                  st.validation = null;
+                  await loadList();
+                } catch (err) { failToast(err, 'patches.remove'); }
+              });
+            },
+          }, 'Remove'));
+          actions.push(h('button', { class: 'btn small ghost', type: 'button', onclick: function () { st.selectedId = null; st.detail = null; st.validation = null; drawAll(); } }, 'Close'));
+        }
+        const panel = panelEl({
+          title: detail ? detail.name : (row ? row.name : st.selectedId),
+          sub: detail ? detail.id + ' | ' + (detail.package || '') : st.selectedId,
+          actions: actions,
+        });
+        if (st.detailLoading) panel.appendChild(loadingEl('Loading patch'));
+        else if (st.detailError) panel.appendChild(errorEl(st.detailError, function () { loadDetail(st.selectedId); }));
+        else if (detail) {
+          panel.appendChild(defsEl([
+            ['Enabled', badge(detail.enabled ? 'yes' : 'no', detail.enabled ? 'ok' : 'warn')],
+            ['Build', detail.build || 'n/a'],
+            ['Author', detail.author || 'n/a'],
+            ['Needs restart', detail.needs_restart ? 'yes' : 'no'],
+            ['Units', detail.enabled_units + ' enabled / ' + detail.unit_count + ' total'],
+            ['Checksum', h('span', { class: 'mono break', text: (detail.checksum || '').slice(0, 24) + (detail.checksum_ok ? ' (ok)' : ' (changed)') })],
+            ['Source', detail.source || 'n/a'],
+            ['Description', detail.description || 'n/a'],
+          ]));
+          if (st.validationError) panel.appendChild(errorEl(st.validationError));
+          else if (st.validating) panel.appendChild(loadingEl('Resolving units against the DEX index'));
+          else if (st.validation) {
+            const v = st.validation;
+            panel.appendChild(h('div', { class: 'grid cols-auto summary-strip' },
+              statEl('Resolvable', v.resolvable ? 'yes' : 'no', v.ok + ' of ' + v.total + ' units resolved', v.resolvable ? 'ok' : 'bad'),
+              statEl('Unresolved', v.unresolved, v.disabled + ' disabled units', v.unresolved ? 'bad' : 'ok'),
+              statEl('DEX build', (v.provenance || {}).version_name || 'n/a', (v.provenance || {}).artifact_kind || 'unknown', ''),
+              statEl('DEX source', (v.provenance || {}).source || 'n/a', (v.provenance || {}).sha256 ? 'sha256 ' + String(v.provenance.sha256).slice(0, 12) : '', '')));
+          }
+          const unitRows = (detail.units || []).map(function (unit, index) {
+            return { index: index, unit: unit, validation: validationFor(index) };
+          });
+          panel.appendChild(tableEl([
+            { key: 'index', label: '#', numeric: true, className: 'tight' },
+            { key: 'state', label: 'State', render: function (r) {
+              const v = r.validation;
+              const unitOn = r.unit.enabled !== false;
+              if (!v) return badge(unitOn ? 'enabled' : 'disabled', unitOn ? 'info' : 'warn');
+              const label = v.status === 'ok' && !unitOn ? 'disabled (ok)' : v.status;
+              return badge(label, v.status === 'ok' ? (unitOn ? 'ok' : 'warn') : (unitOn ? 'bad' : 'warn'));
+            } },
+            { key: 'class', label: 'Class', render: function (r) { return h('span', { class: 'mono small break', text: r.unit.class || '' }); } },
+            { key: 'method', label: 'Method', render: function (r) { return h('span', { class: 'mono small', text: (r.unit.method || '') + (r.unit.static ? ' (static)' : '') }); } },
+            { key: 'signature', label: 'Signature', render: function (r) { return h('span', { class: 'mono small break', text: r.validation ? r.validation.signature : '' }); } },
+            { key: 'detail', label: 'Detail', render: function (r) {
+              return h('span', { class: 'small break', text: (r.validation && r.validation.detail) || r.unit.name || '' });
+            } },
+            { key: 'actions', label: '', render: function (r) {
+              const unitOn = r.unit.enabled !== false;
+              const btn = h('button', {
+                class: 'btn small' + (unitOn ? '' : ' active'), type: 'button',
+                onclick: function (ev) {
+                  ev.stopPropagation();
+                  busy(ev.currentTarget, async function () {
+                    try {
+                      await apiPost('/api/patches/unit', { id: st.selectedId, index: r.index, enabled: !unitOn });
+                      toast('Unit ' + r.index + (unitOn ? ' disabled' : ' enabled'), 'ok');
+                      await loadDetail(st.selectedId);
+                      await loadList();
+                    } catch (err) { failToast(err, 'patches.unit'); }
+                  });
+                },
+              }, unitOn ? 'Disable' : 'Enable');
+              return btn;
+            } },
+          ], unitRows, { maxHeight: '360px' }));
+        }
+        detailHost.appendChild(panel);
+      }
+
+      function drawGate() {
+        clearEl(gateHost);
+        const tdxInput = h('input', { type: 'text', placeholder: '/path/to/tdx.log (optional)', spellcheck: 'false', 'aria-label': 'tdx.log path' });
+        const patchInput = h('input', { type: 'text', placeholder: 'remote patches.json (optional)', spellcheck: 'false', 'aria-label': 'Remote patches.json path' });
+        const runBtn = h('button', {
+          class: 'btn small primary', type: 'button',
+          onclick: function (ev) {
+            busy(ev.currentTarget, async function () {
+              st.gateBusy = true;
+              st.gateError = null;
+              drawGate();
+              try {
+                const body = {};
+                if (tdxInput.value.trim()) body.tdx_log = tdxInput.value.trim();
+                if (patchInput.value.trim()) body.patches_file = patchInput.value.trim();
+                st.gate = await apiPost('/api/doctor/gate', body);
+              } catch (err) {
+                st.gate = null;
+                st.gateError = err;
+                failToast(err, 'doctor.gate');
+              }
+              if (!view.isConnected) return;
+              st.gateBusy = false;
+              drawGate();
+            });
+          },
+        }, 'Run gate');
+        const panel = panelEl({
+          title: 'Same-build gate',
+          sub: 'DEX provenance vs installed package, patch units, hook markers and process freshness',
+          actions: runBtn,
+          flush: false,
+        });
+        panel.appendChild(h('div', { class: 'toolbar' },
+          fieldEl('tdx.log path', tdxInput),
+          fieldEl('Remote patches.json', patchInput)));
+        if (st.gateBusy) panel.appendChild(loadingEl('Running same-build gate'));
+        else if (st.gateError) panel.appendChild(errorEl(st.gateError));
+        else if (!st.gate) panel.appendChild(h('span', { class: 'small muted', text: 'Run the gate after attaching or after refreshing the DEX index to confirm the running process matches the build and the patch files.' }));
+        else {
+          const g = st.gate;
+          panel.appendChild(h('div', { class: 'grid cols-auto summary-strip' },
+            statEl('Gate', g.ok ? 'ok' : 'attention needed', g.ok ? 'all checks passed or unknown' : 'attention: ' + (g.attention || []).join(', '), g.ok ? 'ok' : 'bad'),
+            statEl('Checks', Object.keys(g.checks || {}).length, (g.unknown || []).length + ' unknown', ''),
+            statEl('Checked', fmtIsoTime(g.checked_at ? new Date(g.checked_at * 1000).toISOString() : null), '', '')));
+          const rows = Object.keys(g.checks || {}).map(function (name) {
+            const item = g.checks[name] || {};
+            return { name: name, item: item };
+          });
+          panel.appendChild(tableEl([
+            { key: 'name', label: 'Check', className: 'mono' },
+            { key: 'state', label: 'State', render: function (r) {
+              const state = r.item.state || (r.item.ok === true ? 'ok' : (r.item.ok === false ? 'failed' : 'unknown'));
+              return badge(state, r.item.ok === true ? 'ok' : (r.item.ok === false ? 'bad' : 'warn'));
+            } },
+            { key: 'detail', label: 'Detail', render: function (r) {
+              const item = Object.assign({}, r.item);
+              delete item.state;
+              delete item.ok;
+              return h('span', { class: 'mono small break', text: JSON.stringify(item) });
+            } },
+          ], rows));
+        }
+        gateHost.appendChild(panel);
+      }
+
+      function drawList() {
+        clearEl(listHost);
+        const pathInput = h('input', { type: 'text', placeholder: '/path/to/patch-export.json', spellcheck: 'false', 'aria-label': 'Patch file path' });
+        const replaceBox = h('input', { type: 'checkbox', id: 'patch-replace' });
+        const importBtn = h('button', {
+          class: 'btn small primary', type: 'button',
+          onclick: function (ev) {
+            const target = pathInput.value.trim();
+            if (!target) { toast('Enter a patch JSON path', 'warn'); return; }
+            busy(ev.currentTarget, async function () {
+              try {
+                const r = await apiPost('/api/patches/import', { path: target, replace: replaceBox.checked });
+                toast('Imported ' + (r.imported || []).length + ', updated ' + (r.updated || []).length + ', skipped ' + (r.skipped || []).length, 'ok');
+                pathInput.value = '';
+                await loadList();
+              } catch (err) { failToast(err, 'patches.import'); }
+            });
+          },
+        }, 'Import');
+        const validateAllBtn = h('button', {
+          class: 'btn small', type: 'button',
+          onclick: function (ev) {
+            busy(ev.currentTarget, async function () {
+              try {
+                const r = await apiPost('/api/patches/validate', {});
+                toast(r.checked + ' patches checked: ' + (r.resolvable ? 'all resolvable' : 'some units unresolved'), r.resolvable ? 'ok' : 'warn');
+                if (st.selectedId) await loadDetail(st.selectedId);
+              } catch (err) { failToast(err, 'patches.validate'); }
+            });
+          },
+        }, 'Validate all');
+        const panel = panelEl({
+          title: 'Patch bundles',
+          sub: (st.patches.length ? st.patches.length + ' patches' : 'none imported') + (st.storeFile ? ' | ' + st.storeFile : ''),
+          actions: [validateAllBtn, h('button', { class: 'btn small', type: 'button', onclick: function () { loadList(); } }, 'Refresh')],
+          flush: true,
+        });
+        const importBar = h('div', { class: 'toolbar', style: { borderRadius: 0 } },
+          fieldEl('Import JSON', pathInput),
+          h('label', { class: 'check', style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } }, replaceBox, h('span', { text: 'replace existing' })),
+          importBtn);
+        panel.appendChild(importBar);
+        if (st.error) panel.appendChild(errorEl(st.error, loadList));
+        else if (st.loading && !st.patches.length) panel.appendChild(loadingEl('Reading patch store'));
+        else if (!st.patches.length) panel.appendChild(emptyEl('No patches imported', 'Import a FlexDroid patch export (a single object with a units array, or an array of such objects) to toggle patches, validate units against the DEX index, and include them in the build gate.'));
+        else {
+          panel.appendChild(tableEl([
+            { key: 'name', label: 'Name', render: function (r) { return h('span', { class: 'break', text: r.name || r.id }); } },
+            { key: 'enabled', label: 'Enabled', render: function (r) { return badge(r.enabled ? 'on' : 'off', r.enabled ? 'ok' : 'warn'); }, className: 'tight' },
+            { key: 'units', label: 'Units', numeric: true, render: function (r) { return r.enabled_units + ' / ' + r.unit_count; } },
+            { key: 'build', label: 'Build', render: function (r) { return r.build || 'n/a'; }, className: 'tight' },
+            { key: 'checksum', label: 'Checksum', render: function (r) {
+              return badge(r.checksum_ok ? 'ok' : 'changed', r.checksum_ok ? 'ok' : 'warn');
+            }, className: 'tight' },
+            { key: 'source', label: 'Source', render: function (r) { return h('span', { class: 'small muted break', text: r.source || '' }); } },
+          ], st.patches, {
+            rowKey: function (r) { return r.id; },
+            selectedKey: st.selectedId,
+            onRowClick: function (r) { st.selectedId = r.id; st.validation = null; st.validationError = null; loadDetail(r.id); drawList(); },
+          }));
+        }
+        listHost.appendChild(panel);
+      }
+
+      async function loadList() {
+        st.loading = true;
+        try {
+          const r = await apiGet('/api/patches');
+          st.patches = r.patches || [];
+          st.storeFile = r.file || null;
+          st.error = null;
+        } catch (err) {
+          st.error = err;
+          failToast(err, 'patches.list');
+        }
+        if (!view.isConnected) return;
+        st.loading = false;
+        drawAll();
+      }
+
+      async function loadDetail(id) {
+        st.detailLoading = true;
+        st.detailError = null;
+        if (!st.selectedId) st.selectedId = id;
+        drawList();
+        drawDetail();
+        try {
+          st.detail = await apiGet('/api/patches/show', { id: id });
+        } catch (err) {
+          st.detail = null;
+          st.detailError = err;
+          failToast(err, 'patches.show');
+        }
+        if (!view.isConnected) return;
+        st.detailLoading = false;
+        drawDetail();
+      }
+
+      function drawAll() {
+        drawList();
+        drawDetail();
+        drawGate();
+      }
+
+      const intro = panelEl({ title: 'Patch workflow' },
+        h('span', { class: 'small muted', text: 'The patch store lives in $IRISW_HOME/patches.json. Validation resolves each unit class, method, signature and static flag against the active DEX index; the same-build gate combines DEX provenance, patch validation, hook markers from tdx.log and process start time vs patches.json mtime.' }));
+      view.appendChild(intro);
+      view.appendChild(listHost);
+      view.appendChild(detailHost);
+      view.appendChild(gateHost);
+      drawAll();
+      await loadList();
+      drawAll();
+    },
+  };
+
+  /* ====================================================================== */
+  /* tdx.log                                                                */
+  /* ====================================================================== */
+
+  V.tdxlog = {
+    title: 'tdx.log',
+    subtitle: 'FlexDroid hook evidence, marker counts and build hints',
+    group: 'Tools',
+    async render(view) {
+      clearEl(view);
+      const st = {
+        source: null, sizeBytes: null, importedAt: null, lineCount: 0,
+        summary: null, entries: [], error: null, loading: false,
+        search: '', marker: '',
+        importing: false,
+      };
+      const bodyHost = h('div');
+      const toolbarHost = h('div');
+
+      function buildTone(build) {
+        if (!build || !build.hint) return 'warn';
+        if (build.hint === 'mixed') return 'bad';
+        return 'ok';
+      }
+
+      function payloadText(payload) {
+        const keys = Object.keys(payload || {});
+        if (!keys.length) return '';
+        return keys.map(function (k) { return k + '=' + payload[k]; }).join(' ');
+      }
+
+      function drawToolbar() {
+        clearEl(toolbarHost);
+        const pathInput = h('input', { type: 'text', placeholder: '/path/to/tdx.log', spellcheck: 'false', 'aria-label': 'tdx.log path' });
+        const markerInput = h('input', { type: 'text', placeholder: 'marker filter (e.g. body-var)', spellcheck: 'false', 'aria-label': 'Marker filter' });
+        const limitInput = h('input', { type: 'number', min: '1', max: '5000', value: '500', 'aria-label': 'Limit' });
+        const importBtn = h('button', {
+          class: 'btn small primary', type: 'button',
+          onclick: function (ev) {
+            const target = pathInput.value.trim();
+            if (!target) { toast('Enter a tdx.log path', 'warn'); return; }
+            busy(ev.currentTarget, async function () {
+              st.importing = true;
+              st.error = null;
+              try {
+                const r = await apiPost('/api/tdxlog/import', {
+                  path: target,
+                  marker: markerInput.value.trim() || undefined,
+                  limit: Math.max(1, Math.min(5000, intVal(limitInput, 500))),
+                });
+                st.source = r.source;
+                st.sizeBytes = r.size_bytes;
+                st.importedAt = new Date().toISOString();
+                st.lineCount = r.line_count;
+                st.summary = r.summary;
+                st.entries = r.entries || [];
+                toast('Parsed ' + fmtNum(r.line_count) + ' lines, ' + fmtNum(st.entries.length) + ' shown', 'ok');
+              } catch (err) {
+                st.error = err;
+                failToast(err, 'tdxlog.import');
+              }
+              if (!view.isConnected) return;
+              st.importing = false;
+              drawAll();
+            });
+          },
+        }, 'Import');
+        const refreshBtn = h('button', {
+          class: 'btn small', type: 'button',
+          onclick: function () {
+            busy(refreshBtn, async function () { await loadSummary(); });
+          },
+        }, 'Refresh cached');
+        toolbarHost.appendChild(panelEl({
+          title: 'Import tdx.log',
+          sub: 'Reads the file into a bounded snapshot; redaction does not apply to log payloads until exported',
+          flush: false,
+        },
+          h('div', { class: 'toolbar', style: { padding: 0, border: 0 } },
+            fieldEl('tdx.log path', pathInput),
+            fieldEl('Marker', markerInput),
+            fieldEl('Limit', limitInput),
+            importBtn, refreshBtn)));
+      }
+
+      function drawBody() {
+        clearEl(bodyHost);
+        if (st.error) {
+          bodyHost.appendChild(panelEl({ title: 'tdx.log' }, errorEl(st.error, function () { loadSummary(); })));
+          return;
+        }
+        if (!st.summary) {
+          bodyHost.appendChild(panelEl({ title: 'tdx.log evidence' },
+            emptyEl('No tdx.log imported', 'Import a FlexDroid tdx.log to count hook markers, derive the build hint (v1 writes add=12; v2 randomises add=8..20) and inspect entries on a timeline.')));
+          return;
+        }
+        const s = st.summary;
+        const build = s.build || {};
+        bodyHost.appendChild(h('div', { class: 'grid cols-auto summary-strip' },
+          statEl('Lines', fmtNum(st.lineCount), st.source ? st.source.split('/').slice(-1)[0] : '', ''),
+          statEl('Build hint', build.hint || 'unknown', build.unique && build.unique.length ? 'add values: ' + build.unique.join(', ') : 'no add= markers', buildTone(build)),
+          statEl('Markers', Object.keys(s.markers || {}).length, Object.keys(s.markers || {}).slice(0, 4).join(', '), ''),
+          statEl('Span', (s.first_ts || 'n/a') + ' -> ' + (s.last_ts || 'n/a'), st.sizeBytes ? fmtBytes(st.sizeBytes) : '', '')));
+
+        const markers = Object.keys(s.markers || {}).map(function (name) { return { name: name, count: s.markers[name] }; });
+        bodyHost.appendChild(panelEl({ title: 'Markers', sub: markers.length + ' distinct markers', flush: true },
+          markers.length
+            ? tableEl([
+                { key: 'name', label: 'Marker', className: 'mono' },
+                { key: 'count', label: 'Count', numeric: true },
+              ], markers)
+            : emptyEl('No markers found')));
+
+        const markerNames = markers.map(function (m) { return m.name; });
+        const markerSel = h('select', { 'aria-label': 'Marker filter' },
+          [['', 'all markers']].concat(markerNames.map(function (m) { return [m, m]; })).map(function (p) {
+            return h('option', { value: p[0], selected: st.marker === p[0] }, p[1]);
+          }));
+        markerSel.addEventListener('change', function () { st.marker = markerSel.value; drawEntries(); });
+        const searchInput = h('input', { type: 'search', placeholder: 'filter entries', value: st.search, 'aria-label': 'Entry text filter' });
+        searchInput.addEventListener('input', function () { st.search = searchInput.value.trim(); drawEntries(); });
+        const exportPath = h('input', { type: 'text', placeholder: '/path/to/output.json', spellcheck: 'false', 'aria-label': 'Export path' });
+        function exportBtn(fmt) {
+          return h('button', {
+            class: 'btn small', type: 'button',
+            onclick: function (ev) {
+              const out = exportPath.value.trim();
+              if (!out) { toast('Enter an export path', 'warn'); return; }
+              busy(ev.currentTarget, async function () {
+                try {
+                  const r = await apiPost('/api/tdxlog/export', { output: out, format: fmt, marker: st.marker || undefined });
+                  toast('Exported ' + r.entries + ' entries as ' + r.format.toUpperCase() + ' to ' + r.path, 'ok');
+                } catch (err) { failToast(err, 'tdxlog.export'); }
+              });
+            },
+          }, 'Export ' + fmt.toUpperCase());
+        }
+        const entriesHost = h('div');
+        bodyHost.appendChild(panelEl({
+          title: 'Entries',
+          sub: st.entries.length + ' loaded (cached tail is capped at 200 after reload)',
+          flush: true,
+        },
+          h('div', { class: 'toolbar', style: { borderRadius: 0 } },
+            fieldEl('Marker', markerSel),
+            fieldEl('Search', searchInput),
+            fieldEl('Export path', exportPath),
+            exportBtn('json'), exportBtn('csv')),
+          entriesHost));
+
+        function drawEntries() {
+          clearEl(entriesHost);
+          const needle = st.search.toLowerCase();
+          const rows = (st.entries || []).filter(function (e) {
+            if (st.marker && (e.marker || '') !== st.marker) return false;
+            if (needle) {
+              const hay = ((e.text || '') + ' ' + payloadText(e.payload) + ' ' + (e.marker || '')).toLowerCase();
+              if (hay.indexOf(needle) === -1) return false;
+            }
+            return true;
+          }).slice().reverse();
+          if (!st.entries.length) {
+            entriesHost.appendChild(emptyEl('No entries in this import', 'Try a higher limit or clear the marker filter on import.'));
+            return;
+          }
+          if (!rows.length) {
+            entriesHost.appendChild(emptyEl('No entries match the filter'));
+            return;
+          }
+          entriesHost.appendChild(tableEl([
+            { key: 'ts', label: 'Time', render: function (r) { return r.ts || 'n/a'; }, className: 'mono tight' },
+            { key: 'marker', label: 'Marker', render: function (r) { return r.marker ? badge(r.marker, 'info') : h('span', { class: 'muted small', text: '(none)' }); } },
+            { key: 'payload', label: 'Payload', render: function (r) { return h('span', { class: 'mono small break', text: payloadText(r.payload) }); } },
+            { key: 'text', label: 'Text', render: function (r) { return h('span', { class: 'small break', text: r.text || '' }); } },
+          ], rows, { maxHeight: '460px' }));
+        }
+        drawEntries();
+      }
+
+      function drawAll() {
+        drawToolbar();
+        drawBody();
+      }
+
+      async function loadSummary() {
+        st.loading = true;
+        try {
+          const r = await apiGet('/api/tdxlog/summary');
+          if (r.available) {
+            st.source = r.source;
+            st.sizeBytes = r.size_bytes;
+            st.importedAt = r.imported_at ? new Date(r.imported_at * 1000).toISOString() : null;
+            st.lineCount = r.line_count || 0;
+            st.summary = r.summary;
+            st.entries = r.entries || [];
+          } else {
+            st.summary = null;
+            st.entries = [];
+          }
+          st.error = null;
+        } catch (err) {
+          st.error = err;
+          failToast(err, 'tdxlog.summary');
+        }
+        if (!view.isConnected) return;
+        st.loading = false;
+        drawAll();
+      }
+
+      drawAll();
+      await loadSummary();
+    },
+  };
 })();

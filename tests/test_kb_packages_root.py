@@ -309,7 +309,7 @@ class ConfigTests(unittest.TestCase):
                 self.assertTrue(Path(paths.as_dict()[field]).is_dir(), field)
             self.assertTrue(paths.logs.is_dir())
             self.assertTrue(paths.as_dict()["home"].endswith("home"))
-        self.assertEqual(VERSION, "0.2.0")
+        self.assertEqual(VERSION, "0.3.0")
         self.assertTrue(knowledge_path().is_file())
         self.assertTrue(REMOTE_INJECTOR.startswith("/data/local/tmp/"))
         builtin = builtin_scripts_dir()

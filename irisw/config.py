@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Optional
 
 TOOL_NAME = "TDX-IRISW"
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 PACKAGE = "com.whatsapp"
 REMOTE_DIR = "/data/local/tmp/irisw"
@@ -27,6 +27,24 @@ INJECTOR_TTL_SECONDS = 12 * 60 * 60
 MAX_EVENT_LOG = 4000
 MAX_HOOK_HITS_PER_EVENT = 200
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024
+
+# Oldest reports are pruned once the reports directory holds more than this.
+MAX_REPORTS = 100
+MAX_EVENT_LOG_BYTES = 2 * 1024 * 1024
+
+# Databases copied from the target's databases/ directory. Only msgstore and wa
+# are expected everywhere; the rest depend on the app version and are skipped
+# when the file is absent on the device.
+DATABASE_FILES = {
+    "msgstore": "msgstore.db",
+    "wa": "wa.db",
+    "companion_devices": "companion_devices.db",
+    "axolotl": "axolotl.db",
+    "stickers": "stickers.db",
+    "emoji": "emoji.db",
+    "business": "business.db",
+}
+REQUIRED_DATABASES = {"msgstore", "wa"}
 
 
 def assets_dir() -> Path:
@@ -63,6 +81,10 @@ class Paths:
         self.scripts = self.home / "scripts"
         self.logs = self.home / "logs"
         self.plugins = self.home / "plugins"
+        self.patches_file = self.home / "patches.json"
+        self.tdx_log_cache = self.logs / "tdx-log.json"
+        self.serve_state = self.home / "serve.json"
+        self.serve_log = self.logs / "serve-daemon.log"
 
     def ensure(self) -> "Paths":
         for directory in (

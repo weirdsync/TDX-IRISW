@@ -5,7 +5,7 @@
   const GROUPS = [
     { name: 'Inspect', views: ['overview', 'runtime', 'discovery', 'hooks', 'objects'] },
     { name: 'Data', views: ['messaging', 'database', 'profile', 'media'] },
-    { name: 'Tools', views: ['compatibility', 'scripts', 'plugins', 'reports', 'logs'] },
+    { name: 'Tools', views: ['compatibility', 'patches', 'tdxlog', 'scripts', 'plugins', 'reports', 'logs'] },
   ];
   const VIEW_LABELS = {
     overview: 'Overview',
@@ -18,6 +18,8 @@
     profile: 'Profile',
     media: 'Media',
     compatibility: 'Compatibility',
+    patches: 'Patches',
+    tdxlog: 'tdx.log',
     scripts: 'Scripts',
     plugins: 'Plugins',
     reports: 'Reports',

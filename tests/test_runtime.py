@@ -143,10 +143,16 @@ class BuildScriptTests(unittest.TestCase):
     def test_build_agent_script_header(self):
         text = build_agent_script("console.log('bundle');", "127.0.0.1", 9999, "tok", True)
         first, rest = text.split("\n", 1)
-        self.assertEqual(first, 'var __IRISW_CFG__ = {"host":"127.0.0.1","port":9999,"token":"tok","experimentalObjectFields":true};')
+        self.assertEqual(
+            first,
+            'var __IRISW_CFG__ = {"host":"127.0.0.1","port":9999,"token":"tok","experimentalObjectFields":true,"identity":{}};',
+        )
         self.assertEqual(rest, "console.log('bundle');")
         default = build_agent_script("x", "127.0.0.1", 1, "t")
         self.assertIn('"experimentalObjectFields":false', default)
+        self.assertIn('"identity":{}', default)
+        with_identity = build_agent_script("x", "127.0.0.1", 1, "t", identity={"pid": 4321})
+        self.assertIn('"identity":{"pid":4321}', with_identity)
 
     def test_agent_bundle_exists_and_is_configured(self):
         from irisw.config import agent_bundle_path
@@ -372,6 +378,12 @@ class RuntimeSessionTests(unittest.TestCase):
         self.assertTrue(any("rm -f" in call and remote_script in call for call in self.root.calls))
         self.assertEqual(self.events.tail(kind="runtime.attached")[-1]["data"]["pid"], 16000)
         self.assertIn("detached from pid 16000", [e["message"] for e in self.events.tail(kind="runtime.detached")])
+        self.assertEqual(self.events.tail(kind="runtime.detached")[-1]["data"]["active_hooks"], [
+            {"id": 1, "className": None, "methodName": None, "signature": "A.m()", "mode": "skip"}
+        ])
+        self.assertEqual(session.hook_event_count(), 1)
+        self.assertEqual(session.hook_event_count(1), 1)
+        self.assertEqual(session.hook_event_count(99), 0)
         # Re-attach works after detach.
         again = session.attach(16001)
         self.assertTrue(again["attached"])

@@ -10,6 +10,7 @@ snapshot files are never modified even by a buggy query.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -19,14 +20,39 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from ..config import DATABASE_FILES, REQUIRED_DATABASES
 from ..root import RootAccess
 
 REMOTE_DB_DIR = "/data/user/0/com.whatsapp/databases"
 
-DB_FILES: dict[str, str] = {"msgstore": "msgstore.db", "wa": "wa.db"}
+DB_FILES: dict[str, str] = dict(DATABASE_FILES)
 
 MAX_ROWS = 1000
 DEFAULT_QUERY_TIMEOUT_MS = 4000
+META_FILE = "snapshot-meta.json"
+DEFAULT_STALE_SECONDS = 900
+
+
+def stale_after_seconds() -> int:
+    raw = os.environ.get("IRISW_SNAPSHOT_STALE_SECONDS", "").strip()
+    try:
+        return max(1, int(raw)) if raw else DEFAULT_STALE_SECONDS
+    except ValueError:
+        return DEFAULT_STALE_SECONDS
+
+
+def freshness_of(refreshed_at: Optional[float], now: Optional[float] = None, threshold: Optional[int] = None) -> dict[str, Any]:
+    """Label a snapshot's age so consumers never mistake it for live state."""
+    limit = stale_after_seconds() if threshold is None else int(threshold)
+    if refreshed_at is None:
+        return {"state": "snapshot", "freshness": "unknown", "age_seconds": None, "stale_after_seconds": limit}
+    age = max(0, round((time.time() if now is None else now) - float(refreshed_at), 1))
+    return {
+        "state": "snapshot",
+        "freshness": "stale" if age > limit else "fresh",
+        "age_seconds": age,
+        "stale_after_seconds": limit,
+    }
 
 READ_PRAGMAS = {
     "table_info",
@@ -47,6 +73,7 @@ READ_PRAGMAS = {
 KEY_TABLES = {
     "msgstore": ["message", "chat", "jid", "message_media", "message_quoted", "call_log", "props"],
     "wa": ["wa_contacts"],
+    "companion_devices": ["device", "devices"],
 }
 
 _SQLITE = sqlite3
@@ -118,6 +145,8 @@ class DatabaseManager:
         self._connections: dict[str, sqlite3.Connection] = {}
         self._locks: dict[str, threading.RLock] = {name: threading.RLock() for name in self.db_files}
         self._meta: dict[str, dict] = {}
+        self._meta_loaded = False
+        self._meta_lock = threading.RLock()
         self._close_lock = threading.RLock()
 
     # -- naming ------------------------------------------------------------
@@ -142,77 +171,208 @@ class DatabaseManager:
         except DatabaseError:
             return False
 
+    def optional(self, name: str) -> bool:
+        return self.key_for(name) not in REQUIRED_DATABASES
+
+    def source_exists(self, name: str) -> bool:
+        """Whether the source database file is present on the device or in source_dir."""
+        key = self.key_for(name)
+        filename = self.db_files[key]
+        remote = f"{self.source_dir}/{filename}"
+        if self.root is not None:
+            return self.root.exists(remote)
+        return (Path(self.source_dir) / filename).exists()
+
+    # -- persisted snapshot metadata ---------------------------------------
+
+    def _load_meta(self) -> None:
+        if self._meta_loaded:
+            return
+        with self._meta_lock:
+            if self._meta_loaded:
+                return
+            meta_path = self.data_dir / META_FILE
+            try:
+                stored = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(stored, dict):
+                    for key, value in stored.items():
+                        if key in self.db_files and isinstance(value, dict):
+                            self._meta.setdefault(key, value)
+            except (OSError, ValueError):
+                pass
+            self._meta_loaded = True
+
+    def _save_meta(self) -> None:
+        meta_path = self.data_dir / META_FILE
+        try:
+            meta_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = meta_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._meta, indent=2, sort_keys=True), encoding="utf-8")
+            tmp.replace(meta_path)
+        except OSError:
+            pass
+
     def snapshot_info(self, name: str) -> dict:
         key = self.key_for(name)
         path = self.snapshot_path(key)
+        self._load_meta()
         info: dict[str, Any] = {
             "database": key,
             "filename": self.db_files[key],
             "exists": path.exists(),
             "path": str(path),
         }
+        meta = self._meta.get(key) or {}
+        refreshed_at = meta.get("refreshed_at")
+        source = meta.get("source")
         if path.exists():
             stat = path.stat()
             info["size_bytes"] = stat.st_size
             info["mtime"] = stat.st_mtime
-        if key in self._meta:
-            info["refreshed_at"] = self._meta[key].get("refreshed_at")
-            info["source"] = self._meta[key].get("source")
+            if refreshed_at is None:
+                # Files copied before metadata was persisted fall back to mtime
+                # and are labelled as such instead of pretending to be tracked.
+                refreshed_at = stat.st_mtime
+                info["refreshed_at_source"] = "file_mtime"
+            elif source:
+                info["source"] = source
+        info["refreshed_at"] = refreshed_at
+        fresh = freshness_of(refreshed_at if path.exists() else None)
+        info["state"] = fresh["state"]
+        info["freshness"] = fresh["freshness"] if path.exists() else "missing"
+        info["age_seconds"] = fresh["age_seconds"]
+        info["stale_after_seconds"] = fresh["stale_after_seconds"]
         return info
 
+    def freshness(self, name: str) -> dict:
+        info = self.snapshot_info(name)
+        return {
+            "database": info["database"],
+            "state": info["state"],
+            "freshness": info["freshness"],
+            "refreshed_at": info.get("refreshed_at"),
+            "age_seconds": info.get("age_seconds"),
+            "stale_after_seconds": info.get("stale_after_seconds"),
+            "has_snapshot": info["exists"],
+        }
+
     # -- snapshots ---------------------------------------------------------
+
+    @staticmethod
+    def _remove_files(base: Path) -> None:
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                Path(str(base) + suffix).unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+
+    @staticmethod
+    def _verify_snapshot(path: Path) -> None:
+        """Run SQLite's quick_check against a staged snapshot without checkpointing its WAL."""
+        try:
+            # Read-only so closing the probe never checkpoints or removes the staged -wal.
+            conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0)
+            try:
+                row = conn.execute("PRAGMA quick_check").fetchone()
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            raise DatabaseError(f"snapshot verification failed for {path.name}: {exc}") from exc
+        result = row[0] if row else "no result"
+        if str(result).lower() != "ok":
+            raise DatabaseError(f"snapshot verification failed for {path.name}: {result}")
+
+    @staticmethod
+    def _install_snapshot(dest: Path, tmp_base: Path) -> None:
+        """Swap the verified staged files into place without ever exposing a partial copy."""
+        # Old sidecars must go before the main file is replaced so SQLite can
+        # never pair a stale WAL with the new snapshot.
+        for suffix in ("-wal", "-shm"):
+            try:
+                Path(str(dest) + suffix).unlink()
+            except FileNotFoundError:
+                pass
+        os.replace(tmp_base, dest)
+        for suffix in ("-wal", "-shm"):
+            staged = Path(str(tmp_base) + suffix)
+            if staged.exists():
+                os.replace(staged, Path(str(dest) + suffix))
 
     def refresh(self, name: str, timeout: int = 120) -> dict:
         key = self.key_for(name)
         filename = self.db_files[key]
         self.data_dir.mkdir(parents=True, exist_ok=True)
         dest = self.data_dir / filename
+        tmp_base = dest.with_name(dest.name + ".tmp")
         started = time.time()
         with self._locks[key]:
             self._close_one(key)
+            self._remove_files(tmp_base)
             if self.root is not None:
                 copied: list[str] = []
-                for suffix in ("", "-wal", "-shm"):
-                    src = f"{self.source_dir}/{filename}{suffix}"
-                    target = str(dest) + suffix
-                    if suffix and not self.root.exists(src):
-                        self.root.run(f"rm -f {target}")
-                        continue
-                    self.root.copy_to_workdir(src, target, mode=0o600)
-                    copied.append(suffix or "main")
+                try:
+                    for suffix in ("", "-wal", "-shm"):
+                        src = f"{self.source_dir}/{filename}{suffix}"
+                        target = str(tmp_base) + suffix
+                        if suffix and not self.root.exists(src):
+                            continue
+                        self.root.copy_to_workdir(src, target, mode=0o600)
+                        copied.append(suffix or "main")
+                except Exception:
+                    self._remove_files(tmp_base)
+                    raise
                 source = f"root:{self.source_dir}/{filename}"
             else:
                 src_path = Path(self.source_dir) / filename
                 if not src_path.exists():
                     raise SnapshotMissing(f"source database not found: {src_path}")
                 copied = ["main"]
-                shutil.copyfile(src_path, dest)
-                os.chmod(dest, 0o600)
-                for suffix in ("-wal", "-shm"):
-                    src_extra = Path(str(src_path) + suffix)
-                    target_extra = Path(str(dest) + suffix)
-                    if src_extra.exists():
-                        shutil.copyfile(src_extra, target_extra)
-                        os.chmod(target_extra, 0o600)
-                        copied.append(suffix)
-                    elif target_extra.exists():
-                        target_extra.unlink()
+                try:
+                    shutil.copyfile(src_path, tmp_base)
+                    os.chmod(tmp_base, 0o600)
+                    for suffix in ("-wal", "-shm"):
+                        src_extra = Path(str(src_path) + suffix)
+                        if src_extra.exists():
+                            target_extra = Path(str(tmp_base) + suffix)
+                            shutil.copyfile(src_extra, target_extra)
+                            os.chmod(target_extra, 0o600)
+                            copied.append(suffix)
+                except Exception:
+                    self._remove_files(tmp_base)
+                    raise
                 source = f"file:{src_path}"
+            try:
+                self._verify_snapshot(tmp_base)
+                self._install_snapshot(dest, tmp_base)
+            finally:
+                # Anything left after a failed check or a partial install is scratch.
+                self._remove_files(tmp_base)
+            self._load_meta()
             self._meta[key] = {
                 "refreshed_at": time.time(),
                 "source": source,
                 "copied": copied,
                 "seconds": round(time.time() - started, 3),
             }
+            self._save_meta()
             info = self.snapshot_info(key)
             info["seconds"] = self._meta[key]["seconds"]
             info["copied"] = copied
+            info["data_state"] = "snapshot"
             return info
 
     def refresh_all(self) -> dict:
         results = {}
         for key in self.db_files:
-            results[key] = self.refresh(key)
+            if self.optional(key) and not self.source_exists(key) and not self.snapshot_exists(key):
+                results[key] = {"database": key, "exists": False, "skipped": True, "reason": "not present on device"}
+                continue
+            try:
+                results[key] = self.refresh(key)
+            except SnapshotMissing as exc:
+                results[key] = {"database": key, "exists": False, "error": str(exc)}
         return results
 
     # -- connections -------------------------------------------------------
@@ -346,6 +506,7 @@ class DatabaseManager:
                 raise DatabaseError(f"cannot read {table}: {exc}") from exc
             has_more = len(fetched) > limit
             rows = [{col: json_safe(row[col]) for col in columns} for row in fetched[:limit]]
+            fresh = self.freshness(key)
             return {
                 "database": key,
                 "table": table,
@@ -355,6 +516,8 @@ class DatabaseManager:
                 "limit": limit,
                 "offset": offset,
                 "has_more": has_more,
+                "state": "snapshot",
+                "freshness": fresh,
             }
 
     def query(self, name: str, sql: str, limit: int = 200, timeout_ms: int = DEFAULT_QUERY_TIMEOUT_MS) -> dict:
@@ -391,6 +554,7 @@ class DatabaseManager:
                     pass
             truncated = len(fetched) > limit
             rows = [[json_safe(value) for value in tuple(row)] for row in fetched[:limit]]
+            fresh = self.freshness(key)
             return {
                 "database": key,
                 "columns": columns,
@@ -398,6 +562,8 @@ class DatabaseManager:
                 "row_count": len(rows),
                 "truncated": truncated,
                 "limit": limit,
+                "state": "snapshot",
+                "freshness": fresh,
             }
 
     def stats(self, name: str) -> dict:
@@ -429,6 +595,8 @@ class DatabaseManager:
             "key_counts": counts,
             "pragmas": pragmas,
             "read_only": True,
+            "state": "snapshot",
+            "freshness": self.freshness(key),
         }
 
     def fetchall(self, name: str, sql: str, params: tuple = ()) -> list[dict]:

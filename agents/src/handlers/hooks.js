@@ -208,12 +208,20 @@ export function createHookHandlers(ctx) {
               time: Date.now(),
               threadId: Process.getCurrentThreadId()
             };
-            try { rec.args = args.map(describeValue); } catch (e) { rec.args = []; }
+            try { rec.args = args.map(function (value) {
+              if (typeof value === 'string') return { type: 'java.lang.String', length: value.length, redacted: true };
+              if (value === null || value === undefined || typeof value === 'number' || typeof value === 'boolean') return value;
+              return { $className: value.$className || 'object', redacted: true };
+            }); } catch (e) { rec.args = []; }
+            if (record.captureArgs) {
+              rec.args = args.map(describeValue);
+              rec.argsCaptured = true;
+            }
             if (record.captureStack) rec.stack = jsStack(4);
             if (record.javaStack) rec.javaStack = javaStack(8);
             if (record.captureThis || record.captureArgs) {
-              const refs = [];
-              if (record.captureThis) {
+          const refs = [];
+          if (record.captureThis) {
                 const ref = ctx.capture(self, { hookId: record.id, source: 'this' });
                 if (ref) rec.thisRef = ref;
               }
@@ -224,6 +232,10 @@ export function createHookHandlers(ctx) {
                 }
                 if (refs.length) rec.argRefs = refs;
               }
+            }
+            if (record.mode === 'crash') {
+              rec.risk = 'behavior-changing';
+              rec.warning = 'This hook intentionally throws inside the target process.';
             }
           }
 

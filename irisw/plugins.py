@@ -30,7 +30,6 @@ from typing import Any, Callable, Optional
 
 API_VERSION = 1
 MANIFEST_NAME = "plugin.json"
-VALID_ID = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
 
 
 class PluginError(RuntimeError):
@@ -128,12 +127,6 @@ class PluginManager:
                 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
                 if not isinstance(manifest, dict):
                     raise ValueError("manifest must be a JSON object")
-                declared = manifest.get("name")
-                if isinstance(declared, str) and declared.strip():
-                    clean = declared.strip()
-                    if clean != plugin_id and all(ch in VALID_ID for ch in clean) and clean not in found:
-                        # Directory name stays the identifier; declared name is informational.
-                        pass
                 if manifest.get("api_version") != API_VERSION:
                     raise ValueError(
                         f"unsupported api_version {manifest.get('api_version')!r}; expected {API_VERSION}"

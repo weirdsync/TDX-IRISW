@@ -1,10 +1,11 @@
-import http.client
 import json
 import shutil
 import sqlite3
 import tempfile
+import os
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -14,6 +15,7 @@ from tests.support import (
     FakeRoot,
     FakeRuntime,
     build_sample_apk,
+    http_request,
     make_media_tree,
     make_msgstore,
     make_wa,
@@ -23,6 +25,8 @@ from irisw.config import REMOTE_INJECTOR, Paths
 from irisw.monitoring import EventLog
 from irisw.server import ROUTES, classify_error, create_server
 from irisw.service import IrisW
+
+_DEFAULT_TOKEN = object()
 
 
 class ServerHarness(unittest.TestCase):
@@ -72,16 +76,12 @@ class ServerHarness(unittest.TestCase):
 
     # -- HTTP helpers ------------------------------------------------------
 
-    def raw(self, method: str, path: str, body: bytes | None = None, headers: dict | None = None):
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
-        try:
-            conn.request(method, path, body=body, headers=headers or {})
-            response = conn.getresponse()
-            payload = response.read()
-            out_headers = {k.lower(): v for k, v in response.getheaders()}
-            return response.status, payload, out_headers
-        finally:
-            conn.close()
+    def raw(self, method: str, path: str, body: bytes | None = None, headers: dict | None = None, token=_DEFAULT_TOKEN):
+        # Every harness request authenticates with the server token unless a
+        # test passes token=None (unauthenticated) or a different string.
+        if token is _DEFAULT_TOKEN:
+            token = self.server.token
+        return http_request(self.port, method, path, token=token, body=body, headers=headers)
 
     def get(self, url: str, **params):
         if params:
@@ -117,7 +117,7 @@ class ApiTests(ServerHarness):
     def test_health_overview_device_package(self):
         health = self.ok("GET", "/api/health")
         self.assertEqual(health["name"], "TDX-IRISW")
-        self.assertEqual(health["version"], "0.2.0")
+        self.assertEqual(health["version"], "0.3.0")
         self.assertIn("time", health)
 
         overview = self.ok("GET", "/api/overview")
@@ -154,6 +154,7 @@ class ApiTests(ServerHarness):
         html = body.decode("utf-8")
         self.assertIn("TDX", html)
         self.assertNotIn("<script>", html)
+        self.assertIn(f'<meta name="irisw-token" content="{self.server.token}">', html)
 
         for asset in ("styles.css", "core.js", "views-runtime.js", "views-data.js", "views-tools.js", "app.js"):
             status, body, headers = self.raw("GET", "/" + asset)
@@ -218,6 +219,53 @@ class ApiTests(ServerHarness):
             self.assertIn(method, ("GET", "POST"))
             self.assertTrue(path.startswith("/api/"))
         self.assertEqual(len(ROUTES), len({key for key in ROUTES}))
+
+    def test_static_calls_trace_sink_and_export_routes(self):
+        self.ok("POST", "/api/dex/build")
+        calls = self.ok("POST", "/api/classes/calls", className="com.example.Foo", method="greet", signature="greet(java.lang.String,int)java.lang.String")
+        self.assertEqual(calls["method"]["dex"], "classes.dex")
+        self.assertEqual(calls["provenance"]["source"], "local")
+        traced = self.ok("POST", "/api/classes/trace", className="com.example.Foo", method="greet", signature="greet(java.lang.String,int)java.lang.String")
+        self.assertIn("may dispatch to an override", " ".join(traced["boundaries"]))
+        sinks = self.ok("POST", "/api/classes/sinks", prefix="com.example")
+        self.assertEqual(sinks["assessment"], "candidate-only")
+        self.assertEqual(sinks["reachability"], "not-computed")
+        exported = self.ok("POST", "/api/classes/export", path=str(self.dir / "index.jsonl"), prefix="com.example")
+        self.assertEqual(exported["classes"], 2)
+        self.assertTrue((self.dir / "index.jsonl").is_file())
+
+    def test_hook_crash_requires_confirmation_and_strings_redact_by_default(self):
+        self.ok("POST", "/api/runtime/attach")
+        self.err("POST", "/api/hooks/add", 400, "bad_request", className="android.os.Bundle", methodName="putString", mode="crash", argumentTypes=["java.lang.String", "java.lang.String"])
+        hook = self.ok("POST", "/api/hooks/add", className="android.os.Bundle", methodName="putString", mode="crash", confirmCrash=True, argumentTypes=["java.lang.String", "java.lang.String"])
+        self.assertEqual(hook["hook"]["mode"], "crash")
+
+    def test_message_report_is_redacted_by_default(self):
+        self.ok("POST", "/api/db/refresh")
+        report = self.ok("GET", "/api/messaging/message-report", id=102)
+        self.assertEqual(report["text"], {"redacted": True, "length": 23})
+        self.assertEqual(report["state"], "snapshot")
+        raw = self.ok("GET", "/api/messaging/message-report", key_id="msg-102", include_text="true")
+        self.assertEqual(raw["text"], "reply with 100% _match_")
+
+    def test_local_logcat_import_redacts_and_filters(self):
+        log = self.dir / "logcat.txt"
+        log.write_text("12-01 10:00:00.000 16000 16001 I com.whatsapp: ready\n12-01 10:00:01.000 17000 17001 E other: no\n", encoding="utf-8")
+        result = self.service.logcat_import(str(log), pid=16000)
+        self.assertEqual(result["matching_lines"], 1)
+        self.assertNotIn("path", result)
+        self.assertTrue(result["lines"][0]["redacted"])
+        self.assertNotIn("com.whatsapp: ready", str(result))
+        raw = self.service.logcat_import(str(log), pid=16000, include_lines=True)
+        self.assertIn("com.whatsapp: ready", raw["lines"][0]["line"])
+
+
+    def test_dex_backed_routes_report_missing_index(self):
+        with mock.patch.object(self.service, "ensure_dex", return_value={}):
+            self.assertIsNone(self.service.dex_index)
+            self.err("POST", "/api/classes/calls", 409, "dex_not_built", className="A", method="m")
+            self.err("POST", "/api/classes/trace", 409, "dex_not_built", className="A", method="m")
+            self.err("POST", "/api/classes/sinks", 409, "dex_not_built")
 
 
 class DataApiTests(ServerHarness):
@@ -290,11 +338,14 @@ class DataApiTests(ServerHarness):
 
         messages = self.ok("GET", "/api/messaging/messages", chat_id=10, order="oldest")
         self.assertEqual([m["id"] for m in messages["messages"]], [101, 102, 103])
+        self.assertEqual(messages["messages"][1]["text"], {"redacted": True, "length": 23})
+        full_messages = self.ok("GET", "/api/messaging/messages", chat_id=10, include_text="true")
+        self.assertEqual(full_messages["messages"][1]["text"], "reply with 100% _match_")
         starred = self.ok("GET", "/api/messaging/messages", starred="true")
         self.assertEqual([m["id"] for m in starred["messages"]], [102])
         by_query = self.ok("GET", "/api/messaging/messages", q="100%")
         self.assertEqual([m["id"] for m in by_query["messages"]], [102])
-        detail = self.ok("GET", "/api/messaging/message", id=102)
+        detail = self.ok("GET", "/api/messaging/message", id=102, include_text="true")
         self.assertEqual(detail["quoted"]["text"], "hello from me")
         self.err("GET", "/api/messaging/message", 404, "not_found", id=99999)
         self.err("GET", "/api/messaging/message", 400, "bad_request")
@@ -351,20 +402,14 @@ class DataApiTests(ServerHarness):
         thread.start()
         port = server.server_address[1]
         try:
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-            conn.request("GET", "/api/db/tables?database=msgstore")
-            response = conn.getresponse()
-            payload = json.loads(response.read())
-            conn.close()
-            self.assertEqual(response.status, 409)
+            status, raw, _ = http_request(port, "GET", "/api/db/tables?database=msgstore", token=server.token)
+            payload = json.loads(raw)
+            self.assertEqual(status, 409)
             self.assertEqual(payload["error"]["code"], "snapshot_missing")
 
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-            conn.request("GET", "/api/messaging/summary")
-            response = conn.getresponse()
-            payload = json.loads(response.read())
-            conn.close()
-            self.assertEqual(response.status, 400)
+            status, raw, _ = http_request(port, "GET", "/api/messaging/summary", token=server.token)
+            payload = json.loads(raw)
+            self.assertEqual(status, 400)
             self.assertEqual(payload["error"]["code"], "database_error")
         finally:
             server.shutdown()
@@ -401,6 +446,13 @@ class RuntimeAndToolApiTests(ServerHarness):
         self.assertIn("stack", stack)
         called = self.ok("POST", "/api/runtime/call", method="classes.exists", params={"name": "android.os.Bundle"})
         self.assertEqual(called, {"exists": True, "name": "android.os.Bundle"})
+        invoked = self.ok("POST", "/api/runtime/call", method="java.invoke", params={
+            "className": "X.Sample", "kind": "static", "method": "add",
+            "argumentTypes": ["int", "int"], "args": [2, 3],
+        })
+        self.assertEqual(invoked["method"], "java.invoke")
+        self.assertEqual(invoked["params"]["argumentTypes"], ["int", "int"])
+        self.assertEqual(invoked["params"]["args"], [2, 3])
         self.err("POST", "/api/runtime/call", 400, "bad_request", method="runtime.shutdown")
         self.err("POST", "/api/runtime/call", 400, "bad_request")
         self.err("POST", "/api/runtime/call", 400, "bad_request", method="runtime.ping", timeout="not-a-number")
@@ -589,7 +641,7 @@ class RuntimeAndToolApiTests(ServerHarness):
         snapshot_lines = [s for s in report["plugin_sections"] if s["id"] == "snapshot-totals"][0]["lines"]
         self.assertTrue(any("msgstore:" in line for line in snapshot_lines))
         document = json.loads(report["json"])
-        self.assertEqual(document["data"]["tool"]["version"], "0.2.0")
+        self.assertEqual(document["data"]["tool"]["version"], "0.3.0")
         self.assertEqual(document["data"]["package"]["version_name"], "2.26.49.97")
         self.assertNotIn("token", json.dumps(document))
         self.assertEqual(document["data"]["profile"]["keys_present"]["self_lid"], True)
@@ -619,8 +671,75 @@ class RuntimeAndToolApiTests(ServerHarness):
         self.assertEqual([e["kind"] for e in tail["events"]], ["logs.cleared"])
 
 
+class AuthHardeningTests(ServerHarness):
+    def test_api_requires_token(self):
+        status, payload, _ = self.raw("GET", "/api/health", token=None)
+        self.assertEqual(status, 401)
+        self.assertEqual(json.loads(payload)["error"]["code"], "unauthorized")
+        status, payload, _ = self.raw("GET", "/api/health", token="wrong-token")
+        self.assertEqual(status, 401)
+        status, payload, _ = self.raw(
+            "POST", "/api/runtime/detach", b"{}", {"Content-Type": "application/json"}, token=None
+        )
+        self.assertEqual(status, 401)
+        status, payload, _ = self.raw("GET", "/api/health")
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(payload)["ok"])
+        # The dashboard itself is readable without the token so the meta tag can deliver it.
+        status, body, _ = self.raw("GET", "/", token=None)
+        self.assertEqual(status, 200)
+        self.assertIn(f'<meta name="irisw-token" content="{self.server.token}">', body.decode("utf-8"))
+
+    def test_cross_origin_post_is_rejected(self):
+        status, payload, _ = self.raw(
+            "POST", "/api/runtime/detach", b"{}", {"Content-Type": "application/json", "Origin": "http://evil.example"}
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(json.loads(payload)["error"]["code"], "forbidden_origin")
+        status, payload, _ = self.raw(
+            "POST", "/api/runtime/detach", b"{}",
+            {"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{self.port + 1}"},
+        )
+        self.assertEqual(status, 403)
+        for origin in (f"http://127.0.0.1:{self.port}", f"http://localhost:{self.port}"):
+            with self.subTest(origin=origin):
+                status, payload, _ = self.raw(
+                    "POST", "/api/runtime/detach", b"{}", {"Content-Type": "application/json", "Origin": origin}
+                )
+                self.assertEqual(status, 200, payload)
+
+    def test_post_body_requires_json_content_type(self):
+        status, payload, _ = self.raw("POST", "/api/runtime/detach", b"{}", {"Content-Type": "text/plain"})
+        self.assertEqual(status, 415)
+        self.assertEqual(json.loads(payload)["error"]["code"], "unsupported_media_type")
+        status, payload, _ = self.raw("POST", "/api/runtime/detach", b"{}")
+        self.assertEqual(status, 415)
+        status, payload, _ = self.raw(
+            "POST", "/api/runtime/detach", b"{}", {"Content-Type": "application/json; charset=utf-8"}
+        )
+        self.assertEqual(status, 200, payload)
+        status, _, _ = self.raw("GET", "/api/health", headers={"Content-Type": "text/plain"})
+        self.assertEqual(status, 200)
+
+    def test_fixed_token_from_option_and_env(self):
+        self.assertGreaterEqual(len(self.server.token), 32)
+        with mock.patch.dict(os.environ, {"IRISW_TOKEN": "env-token-value"}, clear=False):
+            from irisw.server import TOKEN_ENV, create_server
+
+            env_server = create_server(self.service, port=0, quiet=True)
+            try:
+                self.assertEqual(env_server.token, "env-token-value")
+            finally:
+                env_server.server_close()
+            fixed_server = create_server(self.service, port=0, quiet=True, token="cli-token-value")
+            self.assertEqual(fixed_server.token, "cli-token-value")
+            self.assertNotEqual(fixed_server.token, os.environ[TOKEN_ENV])
+            fixed_server.server_close()
+
+
 class ClassifyErrorTests(unittest.TestCase):
     def test_classification_table(self):
+        from irisw.errors import DexNotBuilt, NotFound
         from irisw.features import DatabaseError, QueryRejected, SnapshotMissing
         from irisw.plugins import PluginError
         from irisw.root import RootError
@@ -640,8 +759,10 @@ class ClassifyErrorTests(unittest.TestCase):
             (ScriptError("x"), 400, "script_error"),
             (TimeoutError("x"), 504, "timeout"),
             (FileNotFoundError("x"), 404, "not_found"),
-            (KeyError("k"), 404, "not_found"),
-            (LookupError("l"), 404, "not_found"),
+            (NotFound("n"), 404, "not_found"),
+            (DexNotBuilt("d"), 409, "dex_not_built"),
+            (KeyError("k"), 500, "internal_error"),
+            (LookupError("l"), 500, "internal_error"),
             (PermissionError("x"), 403, "permission_denied"),
             (ValueError("x"), 400, "bad_request"),
             (ZeroDivisionError("x"), 500, "internal_error"),

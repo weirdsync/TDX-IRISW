@@ -12,6 +12,7 @@ import hashlib
 import json
 import lzma
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -31,6 +32,7 @@ from .config import (
     builtin_scripts_dir,
 )
 from .dex import DexError, DexIndex
+from .errors import DexNotBuilt, NotFound
 from .features import (
     ContactBook,
     DatabaseError,
@@ -45,6 +47,7 @@ from .features.profile import parse_prefs_xml
 from .kb import KnowledgeBase
 from .monitoring import EventLog, iso_time
 from .packages import PackageInfo, WhatsAppManager
+from .patches import PatchError, PatchStore, diff_patches, enabled_units, normalize_patch, validate_patch
 from .plugins import PluginError, PluginManager
 from .reporting import ReportGenerator
 from .root import RootAccess, RootError, quote
@@ -58,6 +61,7 @@ from .runtime import (
 )
 from .scriptlib import ScriptEngine, ScriptError
 from .target import Target
+from . import tdxlog
 
 
 def _bool_arg(value: Any, default: Optional[bool] = None) -> Optional[bool]:
@@ -106,7 +110,7 @@ class IrisW:
         user_id: Optional[int] = None,
     ):
         self.paths = (paths or Paths()).ensure()
-        self.events = events or EventLog()
+        self.events = events or EventLog(path=self.paths.logs / "events.jsonl")
         self.root = root or RootAccess()
         self._manager_override = manager
         self._media_root_override = media_root
@@ -122,6 +126,7 @@ class IrisW:
         initial_target = target or Target(package or PACKAGE, 0 if user_id is None else user_id)
         self._configure_target(initial_target)
         self.kb = knowledge or KnowledgeBase()
+        self.patches = PatchStore(self.paths.patches_file)
         self.plugins = PluginManager(self.paths.plugins, events=self.events)
         self.reports = ReportGenerator(self.paths.reports, plugin_manager=self.plugins)
         builtin = Path(builtin_scripts) if builtin_scripts else builtin_scripts_dir()
@@ -310,6 +315,10 @@ class IrisW:
             "objects.list",
             "objects.inspect",
             "objects.clear",
+            "java.invoke",
+            "java.refs",
+            "java.release",
+            "java.clear",
         }
         if method not in allowed:
             raise ValueError(f"method is not exposed through runtime.call: {method}")
@@ -346,7 +355,11 @@ class IrisW:
         captureArgs: bool = False,
         maxHits: int = 50,
         crashMessage: Optional[str] = None,
+        confirmCrash: bool = False,
     ) -> dict:
+        normalized_mode = str(mode or "observe").strip().lower()
+        if normalized_mode == "crash" and not bool(confirmCrash):
+            raise ValueError("mode='crash' changes target behavior and may terminate the app; pass confirmCrash=true after reviewing the target and method")
         params: dict[str, Any] = {
             "className": className,
             "methodName": methodName,
@@ -357,6 +370,8 @@ class IrisW:
             "captureArgs": bool(captureArgs),
             "maxHits": int(maxHits),
         }
+        if normalized_mode == "crash":
+            params["confirmCrash"] = True
         if argumentTypes:
             params["argumentTypes"] = list(argumentTypes)
         if returnType:
@@ -368,7 +383,15 @@ class IrisW:
         self.events.add(
             "hook.added",
             f"hook #{hook.get('id')} {hook.get('signature')} ({hook.get('mode')})",
-            {"hook_id": hook.get("id"), "mode": hook.get("mode")},
+            {
+                "hook_id": hook.get("id"),
+                "mode": hook.get("mode"),
+                "class_name": hook.get("className"),
+                "method_name": hook.get("methodName"),
+                "signature": hook.get("signature"),
+                "risk": "observational" if hook.get("mode") == "observe" else "behavior-changing",
+                "target": {"package": self.target.package, "user_id": self.target.user_id, "pid": self.runtime_status().get("pid")},
+            },
         )
         return result
 
@@ -392,13 +415,73 @@ class IrisW:
     def hooks_status(self) -> dict:
         return self._require_runtime().hooks_status()
 
+    def logcat_import(
+        self,
+        path: str,
+        pid: Optional[int] = None,
+        package: Optional[str] = None,
+        since: Optional[str] = None,
+        until: Optional[str] = None,
+        include_lines: bool = False,
+    ) -> dict:
+        """Read an existing local logcat file; default output contains no log text."""
+        source = Path(path).expanduser().resolve()
+        if not source.is_file():
+            raise FileNotFoundError(f"logcat file not found: {source}")
+        if source.stat().st_size > 128 * 1024 * 1024:
+            raise ValueError("logcat input exceeds 128 MiB limit")
+        pid_text = str(int(pid)) if pid is not None else None
+        package_text = str(package).lower() if package else None
+        matches: list[dict] = []
+        total = 0
+        with source.open("r", encoding="utf-8", errors="replace") as handle:
+            for line_number, raw in enumerate(handle, 1):
+                line = raw.rstrip("\r\n")
+                if pid_text:
+                    # Common threadtime format: MM-DD HH:MM:SS.mmm PID TID L TAG: ...
+                    fields = line.split()
+                    if len(fields) < 4 or fields[2] != pid_text:
+                        continue
+                if package_text and package_text not in line.lower():
+                    continue
+                if since and line < since:
+                    continue
+                if until and line > until:
+                    continue
+                total += 1
+                record = {"line_number": line_number}
+                if not include_lines:
+                    time_match = re.match(r"^(\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+)", line)
+                    record["time"] = time_match.group(1) if time_match else None
+                    record["length"] = len(line)
+                    record["redacted"] = True
+                else:
+                    record["line"] = line[:2000]
+                if len(matches) < 5000:
+                    matches.append(record)
+        fingerprint = hashlib.sha256(source.read_bytes()).hexdigest()
+        result = {
+            "source": "local",
+            "sha256": fingerprint,
+            "size_bytes": source.stat().st_size,
+            "imported_at": time.time(),
+            "filters": {"pid": int(pid) if pid is not None else None, "package": package, "since": since, "until": until},
+            "matching_lines": total,
+            "lines": matches,
+            "truncated": total > len(matches),
+            "content_included": bool(include_lines),
+        }
+        self.events.add("logcat.imported", "local logcat imported", {k: v for k, v in result.items() if k not in ("lines", "path")})
+        return result
+
     def hooks_events(self, hook_id: Optional[int] = None, limit: int = 100) -> dict:
         session = self._runtime
         if session is None:
             return {"events": [], "total": 0, "attached": False}
         hid = _int_arg(hook_id)
         items = session.hook_events(hid, _int_arg(limit, 100) or 100)
-        total = len(session.hook_events(hid, 100000))
+        # Count in place instead of materialising a second list of every event.
+        total = session.hook_event_count(hid)
         return {"events": items, "total": total, "attached": self.attached()}
 
     def objects_list(self) -> dict:
@@ -446,7 +529,11 @@ class IrisW:
             local = Path(self.apk_local) if self.apk_local else self._fetch_apk()
             if not local.exists():
                 raise RuntimeError(f"APK not found: {local}")
-            index = DexIndex(str(local), cache_dir=str(self.paths.cache_for(self.target)))
+            index = DexIndex(
+                str(local),
+                cache_dir=str(self.paths.cache_for(self.target)),
+                source="local" if self.apk_local else "device",
+            )
             summary = index.build(force=force)
             self.dex_index = index
             self.dex_summary = summary
@@ -456,6 +543,13 @@ class IrisW:
                 {"classes": summary["class_count"], "dex_files": len(summary["dex_files"])},
             )
             return summary
+
+    def _dex_index(self) -> DexIndex:
+        self.ensure_dex()
+        index = self.dex_index
+        if index is None:
+            raise DexNotBuilt("DEX index is not built; run POST /api/dex/build first")
+        return index
 
     def dex_status(self) -> dict:
         return {
@@ -480,6 +574,7 @@ class IrisW:
             "count": len(results),
             "limit": lim,
             "index": summary,
+            "provenance": self.dex_index.provenance() if self.dex_index else None,
         }
 
     def classes_inspect(self, name: str, source: str = "auto") -> dict:
@@ -498,6 +593,7 @@ class IrisW:
                     raise DexError("DEX index is not built")
                 dex_detail = self.dex_index.inspect(name)
                 result["sources"]["dex"] = dex_detail
+                result["provenance"] = self.dex_index.provenance()
             except Exception as exc:
                 result["errors"]["dex"] = str(exc)
         want_live = source in ("live", "both") or (source == "auto" and dex_detail is None)
@@ -514,12 +610,95 @@ class IrisW:
                     result["errors"]["live"] = str(exc)
         if not result["sources"]:
             details = "; ".join(f"{key}: {value}" for key, value in result["errors"].items())
-            raise LookupError(f"class not resolved: {name}" + (f" ({details})" if details else ""))
+            raise NotFound(f"class not resolved: {name}" + (f" ({details})" if details else ""))
         result["status"] = "ok"
         return result
 
     def classes_loaded(self, prefix: Optional[str] = None, limit: int = 1000) -> dict:
         return self._require_runtime().classes_loaded(prefix or self.target.package, _int_arg(limit, 1000) or 1000)
+
+    def classes_export(
+        self,
+        output: str,
+        class_prefix: Optional[str] = None,
+        with_instructions: bool = False,
+        limit: Optional[int] = None,
+    ) -> dict:
+        if not isinstance(output, str) or not output.strip():
+            raise ValueError("export output path is required")
+        index = self._dex_index()
+        destination = Path(output).expanduser().resolve()
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        tmp = destination.with_suffix(destination.suffix + ".tmp")
+        try:
+            with tmp.open("w", encoding="utf-8", newline="\n") as handle:
+                result = index.export_jsonl(
+                    handle,
+                    class_prefix=class_prefix,
+                    with_instructions=bool(with_instructions),
+                    limit=_int_arg(limit),
+                )
+            tmp.replace(destination)
+        except Exception:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
+        return {"path": str(destination), **result, "provenance": index.provenance()}
+
+    def classes_calls(
+        self,
+        class_name: str,
+        method_name: str,
+        signature: Optional[str] = None,
+        callee: Optional[str] = None,
+    ) -> dict:
+        index = self._dex_index()
+        return {
+            **index.analyze_calls(class_name, method_name, signature=signature, callee=callee),
+            "provenance": index.provenance(),
+        }
+
+    def classes_trace(
+        self,
+        class_name: str,
+        method_name: str,
+        signature: Optional[str] = None,
+        depth: int = 2,
+        max_nodes: int = 60,
+        callee: Optional[str] = None,
+    ) -> dict:
+        index = self._dex_index()
+        return {
+            **index.trace(
+                class_name,
+                method_name,
+                signature=signature,
+                depth=_int_arg(depth, 2) or 0,
+                max_nodes=_int_arg(max_nodes, 60) or 60,
+                callee_filter=callee,
+            ),
+            "provenance": index.provenance(),
+        }
+
+    def classes_sinks(
+        self,
+        class_prefix: Optional[str] = None,
+        max_results: int = 100,
+        max_methods: int = 20000,
+        include_allocations: bool = True,
+    ) -> dict:
+        index = self._dex_index()
+        return {
+            **index.sinks(
+                class_prefix=class_prefix,
+                max_results=_int_arg(max_results, 100) or 100,
+                max_methods=_int_arg(max_methods, 20000) or 20000,
+                include_allocations=bool(include_allocations),
+            ),
+            "provenance": index.provenance(),
+        }
 
     def classes_exists(self, name: str) -> dict:
         if not isinstance(name, str) or not name.strip():
@@ -596,6 +775,15 @@ class IrisW:
         results: dict[str, Any] = {}
         for key in keys:
             started = time.time()
+            if self.db.optional(key) and not self.db.source_exists(key) and not self.db.snapshot_exists(key):
+                results[key] = {
+                    "ok": True,
+                    "skipped": True,
+                    "database": key,
+                    "reason": "not present on device",
+                    "seconds": 0.0,
+                }
+                continue
             try:
                 info = self.db.refresh(key)
                 results[key] = {"ok": True, **info}
@@ -682,6 +870,7 @@ class IrisW:
         message_type: Optional[int] = None,
         from_me: Optional[bool] = None,
         starred: Optional[bool] = None,
+        include_text: bool = False,
     ) -> dict:
         return self.messaging.messages(
             chat_id=_int_arg(chat_id),
@@ -692,16 +881,384 @@ class IrisW:
             message_type=_int_arg(message_type),
             from_me=_bool_arg(from_me),
             starred=_bool_arg(starred),
+            include_text=bool(include_text),
         )
 
-    def messaging_message(self, message_id: int) -> dict:
+    def messaging_message(self, message_id: int, include_text: bool = False) -> dict:
         mid = _int_arg(message_id)
         if mid is None:
             raise ValueError("message id is required")
-        return self.messaging.message(mid)
+        return self.messaging.message(mid, include_text=include_text)
 
     def messaging_calls(self, limit: int = 50) -> dict:
         return self.messaging.calls(limit=_int_arg(limit, 50) or 50)
+
+    # -- patches -----------------------------------------------------------
+
+    def patches_list(self) -> dict:
+        return {"patches": self.patches.list(), "file": str(self.paths.patches_file)}
+
+    def patches_show(self, patch_id: str) -> dict:
+        patch = self.patches.show(patch_id)
+        result = dict(patch)
+        if self.dex_index is not None or self.paths.cache_for(self.target).exists():
+            try:
+                result["validation"] = validate_patch(self.patches.get(patch_id), self._dex_index())
+            except Exception as exc:
+                result["validation"] = {"error": str(exc)}
+        return result
+
+    def patches_import(self, path: str, replace: bool = False) -> dict:
+        result = self.patches.import_path(path, replace=bool(replace))
+        self.events.add(
+            "patches.imported",
+            f"patches imported: {len(result['imported'])} new, {len(result['updated'])} updated",
+            {"source": result["source"], "imported": result["imported"], "updated": result["updated"]},
+        )
+        return result
+
+    def patches_export(self, patch_id: str, output: str) -> dict:
+        result = self.patches.export_patch(patch_id, output)
+        self.events.add("patches.exported", f"patch exported to {result['path']}", {"id": result["id"]})
+        return result
+
+    def _resolve_patch_spec(self, spec: str) -> dict:
+        candidate = Path(spec).expanduser()
+        if candidate.is_file():
+            try:
+                data = json.loads(candidate.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise PatchError(f"cannot parse patch file: {exc}") from exc
+            items = data if isinstance(data, list) else [data]
+            if not items:
+                raise PatchError(f"patch file is empty: {candidate}")
+            return normalize_patch(items[0], source=str(candidate.resolve()))
+        return self.patches.get(spec)
+
+    def patches_diff(self, left: str, right: str) -> dict:
+        return diff_patches(self._resolve_patch_spec(left), self._resolve_patch_spec(right))
+
+    def patches_validate(self, patch_id: Optional[str] = None) -> dict:
+        index = self._dex_index()
+        if patch_id:
+            patches = [self.patches.get(patch_id)]
+        else:
+            patches = [self.patches.get(item["id"]) for item in self.patches.list()]
+        results = [validate_patch(patch, index) for patch in patches]
+        return {
+            "patches": results,
+            "checked": len(results),
+            "resolvable": all(item["resolvable"] for item in results),
+            "provenance": index.provenance(),
+        }
+
+    def patches_set_enabled(self, patch_id: str, enabled: bool) -> dict:
+        result = self.patches.set_enabled(patch_id, bool(enabled))
+        self.events.add(
+            "patches.toggled",
+            f"patch {'enabled' if enabled else 'disabled'}: {result['name']}",
+            {"id": patch_id, "enabled": bool(enabled)},
+        )
+        return result
+
+    def patches_set_unit_enabled(self, patch_id: str, unit_index: int, enabled: bool) -> dict:
+        result = self.patches.set_unit_enabled(patch_id, int(unit_index), bool(enabled))
+        self.events.add(
+            "patches.unit_toggled",
+            f"patch unit {unit_index} {'enabled' if enabled else 'disabled'}: {result['name']}",
+            {"id": patch_id, "index": int(unit_index), "enabled": bool(enabled)},
+        )
+        return result
+
+    def patches_remove(self, patch_id: str) -> dict:
+        result = self.patches.remove(patch_id)
+        self.events.add("patches.removed", f"patch removed: {patch_id}", {"id": patch_id})
+        return result
+
+    # -- tdx.log -----------------------------------------------------------
+
+    def tdx_log_import(
+        self,
+        path: str,
+        marker: Optional[str] = None,
+        limit: int = 500,
+        since: Optional[str] = None,
+        until: Optional[str] = None,
+    ) -> dict:
+        result = tdxlog.import_file(path, marker=marker, limit=_int_arg(limit, 500) or 500, since=since, until=until)
+        cache = {
+            "source": result["source"],
+            "size_bytes": result["size_bytes"],
+            "imported_at": time.time(),
+            "line_count": result["line_count"],
+            "summary": result["summary"],
+            "entries": result["entries"][-200:],
+        }
+        tmp = self.paths.tdx_log_cache.with_suffix(".tmp")
+        try:
+            tmp.write_text(json.dumps(cache, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            tmp.replace(self.paths.tdx_log_cache)
+        except OSError:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        self.events.add(
+            "tdxlog.imported",
+            f"tdx.log parsed: {result['line_count']} lines, build {(result['summary'].get('build') or {}).get('hint') or 'unknown'}",
+            {"source": result["source"], "lines": result["line_count"], "marker": marker},
+        )
+        return result
+
+    def tdx_log_export(
+        self,
+        output: str,
+        fmt: str = "json",
+        path: Optional[str] = None,
+        marker: Optional[str] = None,
+    ) -> dict:
+        fmt = (fmt or "json").lower()
+        if fmt not in ("json", "csv"):
+            raise ValueError(f"unsupported tdx.log export format: {fmt}")
+        source = path
+        if not source:
+            cached = self.tdx_log_summary()
+            source = cached.get("source") if cached.get("available") else None
+        if not source:
+            raise FileNotFoundError("no tdx.log source imported yet; pass a path")
+        result = tdxlog.import_file(source, marker=marker, limit=tdxlog.MAX_ENTRIES)
+        destination = Path(output).expanduser().resolve()
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if fmt == "csv":
+            text = tdxlog.to_csv(result["entries"])
+        else:
+            text = json.dumps(result, indent=2, ensure_ascii=False) + "\n"
+        destination.write_text(text, encoding="utf-8")
+        return {
+            "path": str(destination),
+            "format": fmt,
+            "entries": len(result["entries"]),
+            "summary": result["summary"],
+        }
+
+    def tdx_log_summary(self) -> dict:
+        if not self.paths.tdx_log_cache.is_file():
+            return {"available": False, "summary": None}
+        try:
+            data = json.loads(self.paths.tdx_log_cache.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return {"available": False, "error": str(exc)}
+        return {"available": True, **data}
+
+    # -- same-build gate ---------------------------------------------------
+
+    def _process_start_time(self, pid: int) -> Optional[float]:
+        stat = self.root.run("cat /proc/stat")
+        proc = self.root.run(f"cat /proc/{int(pid)}/stat")
+        if not stat.ok or not proc.ok:
+            return None
+        btime = None
+        for line in stat.stdout.splitlines():
+            if line.startswith("btime "):
+                try:
+                    btime = int(line.split()[1])
+                except (IndexError, ValueError):
+                    btime = None
+        if btime is None or ")" not in proc.stdout:
+            return None
+        tail = proc.stdout.rsplit(")", 1)[1].split()
+        if len(tail) < 20:
+            return None
+        try:
+            start_ticks = int(tail[19])
+        except ValueError:
+            return None
+        return round(btime + start_ticks / 100.0, 3)
+
+    def _remote_mtime(self, path: str) -> Optional[float]:
+        res = self.root.run(f"stat -c %Y {quote(path)}")
+        if res.ok:
+            try:
+                return float(res.stdout.strip().split()[0])
+            except (IndexError, ValueError):
+                pass
+        try:
+            local = Path(path)
+            if local.is_file():
+                return local.stat().st_mtime
+        except OSError:
+            pass
+        return None
+
+    def build_gate(self, tdx_log_path: Optional[str] = None, patches_file: Optional[str] = None) -> dict:
+        checks: dict[str, Any] = {}
+
+        # 1. DEX provenance vs the installed package.
+        installed = self.package_info()
+        provenance = None
+        try:
+            self.ensure_dex()
+            provenance = self.dex_index.provenance() if self.dex_index else None
+        except Exception as exc:
+            provenance = {"error": str(exc)}
+        dex_kind = (provenance or {}).get("artifact_kind")
+        dex_version = (provenance or {}).get("version_name")
+        if (
+            not provenance
+            or provenance.get("error")
+            or dex_kind != "apk"
+            or not dex_version
+            or not installed.get("version_name")
+        ):
+            match_state, match_ok = "unknown", None
+        else:
+            same_package = not provenance.get("package") or provenance.get("package") == installed.get("package")
+            same_build = (
+                provenance.get("version_name") == installed.get("version_name")
+                and provenance.get("version_code") == installed.get("version_code")
+            )
+            match_ok = bool(same_package and same_build)
+            match_state = "ok" if match_ok else "mismatch"
+        checks["build_match"] = {
+            "state": match_state,
+            "ok": match_ok,
+            "installed": {
+                "package": installed.get("package"),
+                "version_name": installed.get("version_name"),
+                "version_code": installed.get("version_code"),
+                "base_apk": installed.get("base_apk") or installed.get("code_path"),
+            },
+            "dex": provenance,
+            "source": (provenance or {}).get("source"),
+            "artifact_kind": dex_kind,
+        }
+
+        # 2. Patch units resolvable against the active DEX.
+        try:
+            patch_rows = []
+            total_units = 0
+            ok_units = 0
+            for item in self.patches.list():
+                raw = self.patches.get(item["id"])
+                units = enabled_units(raw)
+                if not units:
+                    patch_rows.append({"id": item["id"], "name": item["name"], "units": 0, "ok": 0, "unresolved": 0, "skipped": True})
+                    continue
+                validation = validate_patch({**raw, "units": units}, self._dex_index())
+                total_units += validation["total"]
+                ok_units += validation["ok"]
+                patch_rows.append({
+                    "id": item["id"],
+                    "name": item["name"],
+                    "units": validation["total"],
+                    "ok": validation["ok"],
+                    "unresolved": validation["unresolved"],
+                    "bad": [u for u in validation["units"] if u["status"] != "ok"][:10],
+                })
+            if not patch_rows:
+                checks["patch_resolvable"] = {"state": "not_present", "ok": None, "patches": []}
+            else:
+                unresolved = total_units - ok_units
+                checks["patch_resolvable"] = {
+                    "state": "ok" if unresolved == 0 else "mismatch",
+                    "ok": unresolved == 0,
+                    "units": total_units,
+                    "resolved": ok_units,
+                    "unresolved": unresolved,
+                    "patches": patch_rows,
+                }
+        except Exception as exc:
+            checks["patch_resolvable"] = {"state": "unknown", "ok": None, "error": str(exc)}
+
+        # 3. Hook markers seen in tdx.log vs the active patch generation.
+        try:
+            if tdx_log_path:
+                log_summary = tdxlog.import_file(tdx_log_path, limit=1)["summary"]
+                log_source = str(Path(tdx_log_path).expanduser().resolve())
+            else:
+                cached = self.tdx_log_summary()
+                log_summary = cached.get("summary") if cached.get("available") else None
+                log_source = cached.get("source")
+            hint = (log_summary or {}).get("build", {}).get("hint")
+            builds = [str(item.get("build") or "") for item in self.patches.list()]
+            expected = None
+            if any(re.search(r"\bv2\b", str(item.get("name") or ""), re.I) for item in self.patches.list()):
+                expected = "v2"
+            elif any(re.search(r"\bv1\b", str(item.get("name") or ""), re.I) for item in self.patches.list()):
+                expected = "v1"
+            if not log_summary:
+                state, ok = "not_present", None
+            elif hint is None:
+                state, ok = "unknown", None
+            elif expected is None:
+                state, ok = "unknown", None
+            elif hint == "mixed":
+                state, ok = "mismatch", False
+            elif hint == expected:
+                state, ok = "ok", True
+            else:
+                state, ok = "mismatch", False
+            checks["hook_markers"] = {
+                "state": state,
+                "ok": ok,
+                "source": log_source,
+                "build_hint": hint,
+                "expected": expected,
+                "patch_builds": [b for b in builds if b],
+                "markers": (log_summary or {}).get("markers"),
+                "add_values": ((log_summary or {}).get("build") or {}).get("unique", []),
+            }
+        except Exception as exc:
+            checks["hook_markers"] = {"state": "unknown", "ok": None, "error": str(exc)}
+
+        # 4. Process started after patches.json was last written on the device.
+        try:
+            remote_patch = patches_file or f"{self.target.data_dir}/files/patches.json"
+            runtime = self.runtime_status()
+            pid = runtime.get("pid") if runtime.get("attached") else None
+            if pid is None:
+                try:
+                    rows = self.manager.processes()
+                    main = next((row for row in rows if row.get("name") == self.target.package), None)
+                    pid = main.get("pid") if main else None
+                except Exception:
+                    pid = None
+            mtime = self._remote_mtime(remote_patch)
+            started = self._process_start_time(pid) if pid else None
+            if started is None and pid is not None:
+                res = self.root.run(f"stat -c %Y /proc/{int(pid)}")
+                if res.ok:
+                    try:
+                        started = float(res.stdout.strip().split()[0])
+                    except (IndexError, ValueError):
+                        started = None
+            if not pid or mtime is None or started is None:
+                state, ok = "unknown", None
+            elif started > mtime:
+                state, ok = "ok", True
+            else:
+                state, ok = "stale", False
+            checks["patch_loaded"] = {
+                "state": state,
+                "ok": ok,
+                "pid": pid,
+                "process_started_at": started,
+                "patches_file": remote_patch,
+                "patches_mtime": mtime,
+                "age_seconds": round(time.time() - mtime, 1) if mtime else None,
+            }
+        except Exception as exc:
+            checks["patch_loaded"] = {"state": "unknown", "ok": None, "error": str(exc)}
+
+        attention = [name for name, item in checks.items() if item.get("ok") is False]
+        unknown = [name for name, item in checks.items() if item.get("ok") is None]
+        return {
+            "ok": not attention,
+            "checked_at": time.time(),
+            "attention": attention,
+            "unknown": unknown,
+            "checks": checks,
+        }
 
     # -- profile -----------------------------------------------------------
 
@@ -836,6 +1393,7 @@ class IrisW:
                 "captureArgs",
                 "maxHits",
                 "crashMessage",
+                "confirmCrash",
             }
             unknown = set(params) - allowed
             if unknown:
@@ -914,15 +1472,23 @@ class IrisW:
     # -- logs --------------------------------------------------------------
 
     def events_log(
-        self, since: int = 0, limit: int = 300, level: Optional[str] = None, kind: Optional[str] = None
+        self,
+        since: int = 0,
+        limit: int = 300,
+        level: Optional[str] = None,
+        kind: Optional[str] = None,
+        offset: int = 0,
     ) -> dict:
         limit = max(1, min(1000, _int_arg(limit, 300) or 300))
         since_n = _int_arg(since, 0) or 0
-        events = self.events.since(since_n, limit=limit, level=level or None, kind=kind or None)
+        offset_n = max(0, _int_arg(offset, 0) or 0)
+        events = self.events.since(since_n, limit=limit, level=level or None, kind=kind or None, offset=offset_n)
         return {
             "events": events,
             "last_seq": self.events.last_seq(),
             "stats": self.events.stats(),
+            "offset": offset_n,
+            "limit": limit,
         }
 
     def events_clear(self) -> dict:
@@ -978,6 +1544,37 @@ class IrisW:
                 data["hooks_error"] = str(exc)
         data["hooks"] = hooks
         data["discovery"] = self.dex_summary
+        provenance = None
+        if self.dex_index is not None:
+            try:
+                provenance = self.dex_index.provenance()
+            except Exception as exc:
+                provenance = {"error": str(exc)}
+        data["dex_provenance"] = provenance
+        try:
+            data["patches"] = self.patches.list()
+        except Exception as exc:
+            data["patches"] = None
+            data["patches_error"] = str(exc)
+        try:
+            cached_log = self.tdx_log_summary()
+            if cached_log.get("available"):
+                data["tdx_log"] = {
+                    "source": cached_log.get("source"),
+                    "imported_at": cached_log.get("imported_at"),
+                    "line_count": cached_log.get("line_count"),
+                    "summary": cached_log.get("summary"),
+                }
+            else:
+                data["tdx_log"] = None
+        except Exception as exc:
+            data["tdx_log"] = None
+            data["tdx_log_error"] = str(exc)
+        if self.dex_summary is not None or data.get("patches"):
+            try:
+                data["gate"] = self.build_gate()
+            except Exception as exc:
+                data["gate"] = {"ok": False, "error": str(exc), "checks": {}}
         databases: dict[str, Any] = {}
         for key in self.db.db_files:
             if not self.db.snapshot_exists(key):
@@ -988,6 +1585,22 @@ class IrisW:
             except Exception as exc:
                 databases[key] = {"error": str(exc)}
         data["database"] = databases
+        data["runtime_events"] = [
+            {"time": event.get("time"), "kind": event.get("kind"), "message": event.get("message"), "data": event.get("data")}
+            for event in self.events.tail(limit=500)
+            if str(event.get("kind", "")).startswith(("runtime.", "hook."))
+        ]
+        try:
+            if self.db.snapshot_exists("msgstore"):
+                ms_summary = self.messaging.summary()
+                data["message_anatomy"] = {
+                    "child_tables": ms_summary.get("child_tables"),
+                    "addons_by_type": ms_summary.get("addons_by_type"),
+                }
+            else:
+                data["message_anatomy"] = None
+        except Exception as exc:
+            data["message_anatomy"] = {"error": str(exc)}
         try:
             data["messaging"] = self.messaging.summary() if self.db.snapshot_exists("msgstore") else None
         except Exception as exc:

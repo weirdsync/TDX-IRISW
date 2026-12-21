@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.0 - 2026-12-22
+
+- Added `serve --daemon` with state in `$IRISW_HOME/serve.json` (0600) and a daemon log. `runtime` and `session` commands reuse a live daemon, `--local` forces a one-shot attach, `session attach` starts a daemon when needed, and `session stop` / `serve --stop` shut it down cleanly.
+- Added the `patches` resource: FlexDroid patch import/export, show, diff, checksums, whole-patch and per-unit toggles, and DEX validation (`missing_class`, `missing_method`, `signature_mismatch`, `static_mismatch`). Exposed in CLI, HTTP API, and a dashboard view.
+- Added `tdx.log` import/summary/export (JSON and CSV) for old ISO, epoch-millisecond, and logcat-style lines, with marker filtering, time windows, and build hints from `antiban body-var add` values. Dashboard view included.
+- Added the same-build gate to `doctor --gate` and `/api/doctor/gate`: DEX provenance vs installed package, patch units vs active DEX, `tdx.log` hook markers vs patch generation, and process start time vs `patches.json` mtime.
+- Snapshots now cover optional `companion_devices`, `axolotl`, `stickers`, `emoji`, and `business` databases when present; absent optional files are skipped.
+- Message inspection now correlates `message_add_on`, `message_quoted`, `message_ui_elements`, `message_mentions`, `message_thumbnail`, `receipt_user`, and `receipt_device`; `messaging report` gains a message anatomy section with text still redacted by default.
+- Added DEX provenance headers across class search/inspect/calls/trace/sinks/export, plus `classes calls`, `trace`, `sinks`, and JSONL `export`, backed by a new DEX bytecode decoder and Manifest AXML parser.
+- Added `java.invoke` to the Frida agent with constructor/overload handling and reference/capture support, plus handler tests.
+- Added `wait_for` to the script engine with polled or static values, predicates, interval, and timeout.
+- Added local `logcat import` with PID/package/time filters and redaction by default; crash-mode hooks now require `confirmCrash`.
+- Event log persists to `$IRISW_HOME/logs/events.jsonl` with rotation, reload on restart, and `offset` pagination. Reports are also rendered as self-contained HTML and pruned to the newest 100.
+- Added per-endpoint sliding-window rate limits on heavy routes and `429 rate_limited` responses; added snapshot freshness metadata on query and report results.
+- Hardened the HTTP API with a per-process `X-IRISW-Token` header, Origin checks on mutating requests, and required JSON `Content-Type`; the dashboard receives the token through a meta tag.
+- Added tests for patches, `tdx.log`, daemon/session state, the build gate, `wait_for`, multi-DB refresh, message child tables, new API routes, CLI parsing, and event/report retention; total suite is 142 tests.
+
 ## 0.2.0 - 2026-12-19
 
 - Added target support (package + Android user) across process lookup, package facts, APK path, preferences, avatars, media, snapshots, DEX cache, runtime attach, reports, and the dashboard.

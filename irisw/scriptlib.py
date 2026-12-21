@@ -34,6 +34,7 @@ TEMPLATE = re.compile(r"\{\{\s*([A-Za-z0-9_.\-]+)\s*\}\}")
 FULL_TEMPLATE = re.compile(r"^\{\{\s*([A-Za-z0-9_.\-]+)\s*\}\}$")
 MAX_STEPS = 100
 MAX_SLEEP_SECONDS = 15.0
+MAX_WAIT_SECONDS = 60.0
 MISSING = object()
 
 
@@ -229,7 +230,8 @@ class ScriptEngine:
                 }
                 try:
                     params = {k: v for k, v in raw_step.items() if k not in ("op", "as", "title", "continueOnError")}
-                    resolved = resolve_templates(params, variables)
+                    # wait_for predicates reference the polled value, which only exists at runtime.
+                    resolved = params if op == "wait_for" else resolve_templates(params, variables)
                     result = self._execute_step(op, resolved, variables, report)
                     step_record["ok"] = True
                     if raw_step.get("as"):
@@ -316,6 +318,8 @@ class ScriptEngine:
             seconds = max(0.0, min(MAX_SLEEP_SECONDS, float(params.get("seconds", 0))))
             time.sleep(seconds)
             return {"slept": seconds}
+        if op == "wait_for":
+            return self._wait_for(params, variables)
         if op == "set":
             return params.get("value")
         if op == "report":
@@ -333,6 +337,51 @@ class ScriptEngine:
         if provider is None:
             raise ScriptError(f"unknown op: {op}")
         return provider(params)
+
+    def _wait_for(self, params: dict, variables: dict) -> dict:
+        timeout = max(0.0, min(MAX_WAIT_SECONDS, float(resolve_templates(params.get("timeout", 5), variables))))
+        interval = max(0.02, min(5.0, float(resolve_templates(params.get("interval", 0.2), variables))))
+        predicate = params.get("until") if isinstance(params.get("until"), dict) else {
+            key: params[key] for key in ("equals", "notNull", "truthy", "contains", "atLeast") if key in params
+        }
+        if not predicate:
+            raise ScriptError("wait_for needs an until predicate (equals, notNull, truthy, contains, atLeast)")
+        poll = params.get("poll")
+        if poll is not None:
+            if not isinstance(poll, dict) or not isinstance(poll.get("op"), str):
+                raise ScriptError("wait_for.poll must be an object with an op")
+            provider = self.providers.get(poll["op"])
+            if provider is None:
+                raise ScriptError(f"unknown op: {poll['op']}")
+        started = time.monotonic()
+        deadline = started + timeout
+        attempts = 0
+        last_value: Any = None
+        last_error = "predicate never evaluated"
+        while True:
+            attempts += 1
+            try:
+                if poll is not None:
+                    poll_params = resolve_templates({k: v for k, v in poll.items() if k != "op"}, variables)
+                    last_value = provider(poll_params)
+                else:
+                    last_value = resolve_templates(params.get("value"), variables)
+                scope = {"value": last_value, **variables}
+                check = resolve_templates(predicate, scope)
+                self._assert(check, scope)
+                return {
+                    "matched": True,
+                    "attempts": attempts,
+                    "seconds": round(time.monotonic() - started, 3),
+                    "value": last_value,
+                }
+            except ScriptError as exc:
+                last_error = str(exc)
+            except Exception as exc:
+                last_error = str(exc)
+            if time.monotonic() >= deadline:
+                raise ScriptError(f"wait_for timed out after {timeout:g}s ({attempts} attempts): {last_error}")
+            time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
 
     def _assert(self, params: dict, variables: dict) -> None:
         if "equals" in params:

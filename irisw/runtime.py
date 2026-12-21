@@ -61,12 +61,14 @@ def build_agent_script(
     port: int,
     token: str,
     experimental_object_fields: bool = False,
+    identity: Optional[dict] = None,
 ) -> str:
     cfg = {
         "host": host,
         "port": int(port),
         "token": token,
         "experimentalObjectFields": bool(experimental_object_fields),
+        "identity": identity or {},
     }
     header = "var __IRISW_CFG__ = " + json.dumps(cfg, separators=(",", ":")) + ";\n"
     return header + bundle_source
@@ -310,6 +312,7 @@ class RuntimeSession:
         self._last_error: Optional[str] = None
         self._stopping = False
         self._hook_events: deque[dict] = deque(maxlen=800)
+        self._active_hooks: dict[Any, dict] = {}
 
     # -- internals ---------------------------------------------------------
 
@@ -349,12 +352,37 @@ class RuntimeSession:
     def _on_event(self, name: str, data: Any) -> None:
         if name == "hook.hit" and isinstance(data, dict):
             self._hook_events.append(data)
-            kind = "hook.hit"
-            message = f"hook {data.get('hookId')} {data.get('signature', '')}"
-        else:
-            kind = f"agent.{name}"
-            message = name
-        self._emit(kind, message, data if isinstance(data, dict) else {"value": data})
+        if name == "runtime.hook" and isinstance(data, dict):
+            self._track_hook_event(data)
+        if name in ("runtime.hook", "hook.hit") and isinstance(data, dict):
+            self._emit(
+                "runtime.hook_event" if name == "runtime.hook" else "hook.hit",
+                f"{name}: {data.get('action') or data.get('signature') or 'event'}",
+                data,
+            )
+        self._emit(f"agent.{name}", name, data if isinstance(data, dict) else {"value": data})
+
+    def _track_hook_event(self, data: dict) -> None:
+        action = data.get("action")
+        hook_id = data.get("hookId")
+        if action == "add" and hook_id is not None:
+            self._active_hooks[hook_id] = {
+                "id": hook_id,
+                "className": data.get("className"),
+                "methodName": data.get("methodName"),
+                "signature": data.get("signature"),
+                "mode": data.get("mode"),
+            }
+        elif action == "remove" and hook_id is not None:
+            self._active_hooks.pop(hook_id, None)
+        elif action == "clear":
+            self._active_hooks.clear()
+        elif action == "shutdown" and isinstance(data.get("activeHooks"), list):
+            self._active_hooks = {
+                hook["id"]: dict(hook)
+                for hook in data["activeHooks"]
+                if isinstance(hook, dict) and hook.get("id") is not None
+            }
 
     def _on_close(self, reason: str) -> None:
         if not self._stopping:
@@ -463,6 +491,7 @@ class RuntimeSession:
             if self.is_attached():
                 raise AttachError(f"already attached to pid {self._pid}")
             pid = int(pid)
+            self._emit("runtime.attach_started", f"attaching to pid {pid}", {"pid": pid})
             if not self.agent_path.exists():
                 raise AttachError(f"agent bundle not found: {self.agent_path} (run the agent build)")
             if not self.root.exists(self.injector_path):
@@ -499,6 +528,7 @@ class RuntimeSession:
                         port,
                         token,
                         experimental_object_fields=self.experimental_object_fields,
+                    identity={"pid": pid},
                     ).encode("utf-8"),
                 )
                 command = (
@@ -553,8 +583,6 @@ class RuntimeSession:
                 if tail:
                     message += f" | injector log: {tail[:500]}"
                 self._emit("runtime.attach_failed", message, {"pid": pid}, level="error")
-                if isinstance(exc, AttachError):
-                    raise AttachError(message) from exc
                 raise AttachError(message) from exc
 
     def _accept(self, listener: socket.socket, proc: Any) -> socket.socket:
@@ -612,6 +640,7 @@ class RuntimeSession:
                         pass
                     time.sleep(0.12)
             finally:
+                active_hooks = list(self._active_hooks.values())
                 channel.close()
                 self._terminate_process()
                 self._proc = None
@@ -619,8 +648,9 @@ class RuntimeSession:
                 self._pid = None
                 self._started_at = None
                 self._cleanup_remote()
+                self._active_hooks.clear()
                 self._stopping = False
-                self._emit("runtime.detached", f"detached from pid {pid}", {"pid": pid})
+                self._emit("runtime.detached", f"detached from pid {pid}", {"pid": pid, "active_hooks": active_hooks})
             return {"detached": True, "attached": False, "pid": pid}
 
     # -- convenience wrappers ---------------------------------------------
@@ -644,16 +674,44 @@ class RuntimeSession:
         return self.call("classes.loaded", {"prefix": prefix, "limit": int(limit)}, timeout=45)
 
     def hooks_add(self, **params: Any) -> Any:
-        return self.call("hooks.add", params)
+        result = self.call("hooks.add", params)
+        hook = result.get("hook") if isinstance(result, dict) else None
+        if isinstance(hook, dict) and hook.get("id") is not None:
+            self._active_hooks[hook["id"]] = {
+                "id": hook.get("id"),
+                "className": hook.get("className"),
+                "methodName": hook.get("methodName"),
+                "signature": hook.get("signature"),
+                "mode": hook.get("mode"),
+            }
+        return result
 
     def hooks_list(self) -> Any:
-        return self.call("hooks.list", {})
+        result = self.call("hooks.list", {})
+        hooks = result.get("hooks") if isinstance(result, dict) else None
+        if isinstance(hooks, list):
+            self._active_hooks = {
+                hook["id"]: {
+                    "id": hook.get("id"),
+                    "className": hook.get("className"),
+                    "methodName": hook.get("methodName"),
+                    "signature": hook.get("signature"),
+                    "mode": hook.get("mode"),
+                }
+                for hook in hooks
+                if isinstance(hook, dict) and hook.get("id") is not None
+            }
+        return result
 
     def hooks_remove(self, hook_id: int) -> Any:
-        return self.call("hooks.remove", {"id": int(hook_id)})
+        result = self.call("hooks.remove", {"id": int(hook_id)})
+        self._active_hooks.pop(int(hook_id), None)
+        return result
 
     def hooks_clear(self) -> Any:
-        return self.call("hooks.clear", {})
+        result = self.call("hooks.clear", {})
+        self._active_hooks.clear()
+        return result
 
     def hooks_history(self, hook_id: Optional[int] = None, limit: int = 100) -> Any:
         params: dict[str, Any] = {"limit": int(limit)}
@@ -684,6 +742,12 @@ class RuntimeSession:
         if hook_id is not None:
             items = [item for item in items if item.get("hookId") == int(hook_id)]
         return items[-limit:]
+
+    def hook_event_count(self, hook_id: Optional[int] = None) -> int:
+        if hook_id is None:
+            return len(self._hook_events)
+        hid = int(hook_id)
+        return sum(1 for item in self._hook_events if item.get("hookId") == hid)
 
 
 def _sha256(path: Path) -> str:
